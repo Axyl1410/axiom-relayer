@@ -1,4 +1,4 @@
-## Relayer Service – PIONÉ Bridge
+## Relayer Service – PIONE Bridge
 
 The Relayer system acts as the "eyes and ears" of the Bridge: it listens to on-chain events from multiple Bridge deployments (source/target), stores data in MongoDB via Prisma, and provides endpoints for validators to check and approve actions (mint/release).
 
@@ -59,9 +59,9 @@ Main flow:
 
 ### 7. Key Environment Variables
 
-| Variable                    | Description                      | Example                 |
-| --------------------------- | -------------------------------- | ----------------------- |
-| DATABASE_URL                | MongoDB URI                      | mongodb://...           |
+| Variable                     | Description                      | Example                 |
+| ---------------------------- | -------------------------------- | ----------------------- |
+| DATABASE_URL                 | MongoDB URI                      | mongodb://...           |
 | BRIDGE_ADDRESSES             | List of Bridge addresses (comma) | 0xabc,0xdef             |
 | BRIDGE_CHAIN_IDS             | List of corresponding chainIds   | 11155111,84532          |
 | BRIDGE_IS_SOURCE             | 1 if source, 0 if target         | 1,0                     |
@@ -143,7 +143,7 @@ The Relayer service can expose OpenAPI (Swagger) documentation for all REST endp
 
    const config = new DocumentBuilder()
      .setTitle('Relayer API')
-     .setDescription('PIONÉ Bridge Relayer REST API')
+     .setDescription('PIONE Bridge Relayer REST API')
      .setVersion('1.0')
      .build();
    const document = SwaggerModule.createDocument(app, config);
@@ -157,6 +157,14 @@ The Relayer service can expose OpenAPI (Swagger) documentation for all REST endp
 4. Open your browser and visit: [http://localhost:3000/api](http://localhost:3000/api)
 
 You will see the interactive OpenAPI (Swagger UI) documentation for all endpoints under `/relayer`.
+
+### 14. Related Projects
+
+This Relayer service is part of the Axiom Bridge ecosystem. For a complete understanding of the system, check out these related repositories:
+
+- **[Axiom Protocol](https://github.com/Axyl1410/axiom-protocol)** - Core protocol implementation and smart contracts
+- **[Axiom Bridge Contract](https://github.com/Axyl1410/axiom-bridge-contract)** - Bridge smart contracts for cross-chain operations
+- **[Axiom Validator](https://github.com/Axyl1410/axiom-validator)** - Validator node implementation for bridge security
 
 ---
 

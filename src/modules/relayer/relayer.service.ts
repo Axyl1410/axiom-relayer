@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { ActionType } from '@prisma/client';
 import { ethers, isAddress } from 'ethers';
-import { PrismaService } from '../prisma.service';
+import { PrismaService } from '../../database/prisma/prisma.service';
 
 // ABI subset (updated with indexed keywords to match on-chain events, prevents parse errors)
 const ABI = [
