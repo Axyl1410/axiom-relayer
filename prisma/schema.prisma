@@ -1,0 +1,307 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================
+// Bridge Event Tracking Schema (supports observing TWO bridges)
+// Each event model stores: bridgeAddress (deployment we listened to)
+// and chainId (chain where the event was emitted) so a single
+// collection can hold data for multiple chains / deployments.
+// blockNumber/txHash/logIndex are optional (filled if node returns). 
+// Amounts are stored as decimal strings (BigInt safe handling off-chain).
+// =============================================================
+
+enum ActionType {
+  MINT
+  RELEASE
+}
+
+model LockedEvent {
+  id               String   @id @map("_id") // depositId
+  depositId        String   @unique
+  bridgeAddress    String
+  chainId          Int
+  token            String
+  from             String
+  to               String
+  amount           String
+  sourceChainId    Int
+  targetChainId    Int
+  expectedActionId String?
+  blockNumber      Int?
+  txHash           String?
+  logIndex         Int?
+  timestamp        DateTime @default(now())
+
+  @@index([bridgeAddress, chainId])
+  @@index([from])
+  @@index([to])
+  @@index([sourceChainId, targetChainId])
+  @@index([expectedActionId])
+}
+
+model BurnInitiatedEvent {
+  id               String   @id @map("_id") // burnId
+  burnId           String   @unique
+  bridgeAddress    String
+  chainId          Int
+  wrappedToken     String // wrapped token on target chain
+  from             String
+  to               String // recipient on source chain
+  amount           String
+  sourceChainId    Int
+  targetChainId    Int
+  expectedActionId String?
+  blockNumber      Int?
+  txHash           String?
+  logIndex         Int?
+  timestamp        DateTime @default(now())
+
+  @@index([bridgeAddress, chainId])
+  @@index([from])
+  @@index([to])
+  @@index([sourceChainId, targetChainId])
+  @@index([expectedActionId])
+}
+
+model MintExecutedEvent {
+  id            String   @id @map("_id") // depositId (re-uses id from action origin)
+  depositId     String   @unique
+  bridgeAddress String
+  chainId       Int
+  token         String // original token address
+  to            String
+  amount        String
+  blockNumber   Int?
+  txHash        String?
+  logIndex      Int?
+  timestamp     DateTime @default(now())
+
+  @@index([bridgeAddress, chainId])
+  @@index([to])
+}
+
+model ReleaseExecutedEvent {
+  id            String   @id @map("_id") // burnId (re-uses id from action origin)
+  burnId        String   @unique
+  bridgeAddress String
+  chainId       Int
+  token         String // original token address
+  to            String
+  amount        String
+  blockNumber   Int?
+  txHash        String?
+  logIndex      Int?
+  timestamp     DateTime @default(now())
+
+  @@index([bridgeAddress, chainId])
+  @@index([to])
+}
+
+// High-level action entity (derived from ActionProposed + state changes)
+model Action {
+  id            String     @id @map("_id") // actionId
+  actionId      String     @unique
+  bridgeAddress String
+  chainId       Int
+  actionType    ActionType
+  token         String
+  to            String
+  amount        String
+  sourceChainId Int
+  targetChainId Int
+  createdAt     DateTime
+  executed      Boolean    @default(false)
+  executedAt    DateTime?
+  canceled      Boolean    @default(false)
+  canceledAt    DateTime?
+  approvals     Int        @default(0)
+  threshold     Int?
+  // Optional original depositId or burnId (not on-chain in events, may be reconstructed off-chain)
+  originId      String?    @db.String
+
+  approvalsEvents ActionApprovedEvent[]
+  execution       ActionExecutedEvent?
+
+  @@index([bridgeAddress, chainId])
+  @@index([actionType])
+  @@index([executed])
+  @@index([createdAt])
+  // Compound index to speed queries: pending actions ordered by time
+  @@index([executed, createdAt])
+  // Origin linking lookups
+  @@index([originId])
+  // Filter pending = executed=false AND canceled=false
+  @@index([canceled])
+}
+
+model ActionProposedEvent {
+  id            String     @id @map("_id") // actionId
+  actionId      String     @unique
+  bridgeAddress String
+  chainId       Int
+  actionType    ActionType
+  token         String
+  to            String
+  amount        String
+  blockNumber   Int?
+  txHash        String?
+  logIndex      Int?
+  timestamp     DateTime   @default(now())
+
+  @@index([bridgeAddress, chainId])
+  @@index([actionType])
+  // For ordering / pagination by block height
+  @@index([blockNumber])
+}
+
+model ActionApprovedEvent {
+  id            String   @id @map("_id") // synthetic (actionId:signer:txHash or ObjectId) - use separate generated string
+  actionId      String
+  bridgeAddress String
+  chainId       Int
+  signer        String
+  approvals     Int
+  threshold     Int
+  blockNumber   Int?
+  txHash        String?
+  logIndex      Int?
+  timestamp     DateTime @default(now())
+
+  action Action? @relation(fields: [actionId], references: [actionId])
+
+  @@index([actionId])
+  @@index([bridgeAddress, chainId])
+  @@index([signer])
+}
+
+model ActionExecutedEvent {
+  id            String   @id @map("_id") // actionId
+  actionId      String   @unique
+  bridgeAddress String
+  chainId       Int
+  blockNumber   Int?
+  txHash        String?
+  logIndex      Int?
+  timestamp     DateTime @default(now())
+
+  action Action? @relation(fields: [actionId], references: [actionId])
+
+  @@index([bridgeAddress, chainId])
+}
+
+model ActionCanceledEvent {
+  id            String   @id @map("_id") // actionId
+  actionId      String   @unique
+  bridgeAddress String
+  chainId       Int
+  caller        String
+  blockNumber   Int?
+  txHash        String?
+  logIndex      Int?
+  timestamp     DateTime @default(now())
+
+  @@index([bridgeAddress, chainId])
+}
+
+model TimelockUpdatedEvent {
+  id            String   @id @map("_id") // txHash:logIndex or generated
+  bridgeAddress String
+  chainId       Int
+  seconds       Int
+  blockNumber   Int?
+  txHash        String?
+  logIndex      Int?
+  timestamp     DateTime @default(now())
+
+  @@index([bridgeAddress, chainId])
+}
+
+model EmergencyPauseEvent {
+  id            String   @id @map("_id")
+  bridgeAddress String
+  chainId       Int
+  paused        Boolean
+  blockNumber   Int?
+  txHash        String?
+  logIndex      Int?
+  timestamp     DateTime @default(now())
+
+  @@index([bridgeAddress, chainId])
+  @@index([paused])
+}
+
+model WrappedTokenDeployedEvent {
+  id            String   @id @map("_id")
+  bridgeAddress String
+  chainId       Int
+  originalToken String
+  wrappedToken  String
+  name          String
+  symbol        String
+  decimals      Int
+  blockNumber   Int?
+  txHash        String?
+  logIndex      Int?
+  timestamp     DateTime @default(now())
+
+  @@index([bridgeAddress, chainId])
+  @@index([originalToken])
+  @@index([wrappedToken])
+}
+
+// Optional: track which bridge deployments we monitor (for health/status)
+model BridgeDeployment {
+  id            String   @id @map("_id") // bridgeAddress:chainId
+  bridgeAddress String
+  chainId       Int
+  isSourceChain Boolean
+  lastBlock     Int? // last processed block
+  updatedAt     DateTime @updatedAt
+  createdAt     DateTime @default(now())
+
+  @@unique([bridgeAddress, chainId])
+  @@index([isSourceChain])
+}
+
+// Signer configuration change events (from SignerManager)
+model SignersUpdatedEvent {
+  id            String   @id @map("_id") // txHash:logIndex
+  bridgeAddress String
+  chainId       Int
+  signers       String[]
+  threshold     Int
+  blockNumber   Int?
+  txHash        String?
+  logIndex      Int?
+  timestamp     DateTime @default(now())
+
+  @@index([bridgeAddress, chainId])
+  // Fetch latest signer set quickly
+  @@index([blockNumber])
+}
+
+// Processed logs for global deduplication (avoid double-processing when backfill overlaps live)
+model ProcessedLog {
+  id            String   @id @map("_id") // txHash:logIndex
+  bridgeAddress String
+  chainId       Int
+  txHash        String
+  logIndex      Int
+  blockNumber   Int?
+  createdAt     DateTime @default(now())
+
+  @@index([bridgeAddress, chainId])
+  @@index([txHash])
+}
