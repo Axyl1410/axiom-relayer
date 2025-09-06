@@ -180,39 +180,56 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async persistStateTooDB() {
-    try {
-      // Use atomic transaction for all updates
-      await this.prisma.$transaction(async (tx) => {
-        for (const cfg of this.contracts) {
-          if (cfg.lastBlock !== undefined) {
-            await tx.bridgeDeployment.upsert({
-              where: {
-                bridgeAddress_chainId: {
+    const maxRetries = 3;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        // Use atomic transaction for all updates
+        await this.prisma.$transaction(async (tx) => {
+          for (const cfg of this.contracts) {
+            if (cfg.lastBlock !== undefined) {
+              await tx.bridgeDeployment.upsert({
+                where: {
+                  bridgeAddress_chainId: {
+                    bridgeAddress: cfg.address.toLowerCase(),
+                    chainId: cfg.chainId,
+                  },
+                },
+                update: {
+                  lastBlock: cfg.lastBlock,
+                  isSourceChain: cfg.isSourceChain,
+                  updatedAt: new Date(),
+                },
+                create: {
+                  id: `${cfg.address.toLowerCase()}:${cfg.chainId}`,
                   bridgeAddress: cfg.address.toLowerCase(),
                   chainId: cfg.chainId,
+                  isSourceChain: cfg.isSourceChain,
+                  lastBlock: cfg.lastBlock,
                 },
-              },
-              update: {
-                lastBlock: cfg.lastBlock,
-                isSourceChain: cfg.isSourceChain,
-                updatedAt: new Date(),
-              },
-              create: {
-                id: `${cfg.address.toLowerCase()}:${cfg.chainId}`,
-                bridgeAddress: cfg.address.toLowerCase(),
-                chainId: cfg.chainId,
-                isSourceChain: cfg.isSourceChain,
-                lastBlock: cfg.lastBlock,
-              },
-            });
+              });
+            }
           }
+        });
+        break; // Success, exit loop
+      } catch (e) {
+        const msg = (e as Error).message || '';
+        if (msg.includes('write conflict') || msg.includes('deadlock')) {
+          this.logger.warn(
+            `Prisma transaction write conflict/deadlock, retrying (${attempt}/${maxRetries})...`,
+          );
+          if (attempt === maxRetries) {
+            this.logger.error(
+              `Failed to persist state to DB after ${maxRetries} attempts: ${msg}`,
+            );
+            throw e;
+          }
+          // Optional: exponential backoff
+          await new Promise((res) => setTimeout(res, 100 * attempt));
+        } else {
+          this.logger.error(`Failed to persist state to DB: ${msg}`);
+          throw e; // Re-throw to ensure caller knows about the failure
         }
-      });
-    } catch (e) {
-      this.logger.error(
-        `Failed to persist state to DB: ${(e as Error).message}`,
-      );
-      throw e; // Re-throw to ensure caller knows about the failure
+      }
     }
   }
 
@@ -282,7 +299,9 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     await this.initListeners();
 
     // Start periodic incremental scanning
-    const scanIntervalMs = Number(process.env.RELAYER_SCAN_INTERVAL_MS || 15000);
+    const scanIntervalMs = Number(
+      process.env.RELAYER_SCAN_INTERVAL_MS || 15000,
+    );
     this.scanInterval = setInterval(
       () =>
         this.incrementalScanTick().catch((err) =>
@@ -292,7 +311,9 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     ).unref();
 
     // start watchdog to refresh lastBlock & health
-    const intervalMs = Number(process.env.RELAYER_WATCHDOG_INTERVAL_MS || 30000);
+    const intervalMs = Number(
+      process.env.RELAYER_WATCHDOG_INTERVAL_MS || 30000,
+    );
     this.watchdogInterval = setInterval(
       () =>
         this.watchdogTick().catch((err) =>
