@@ -7,83 +7,8 @@ import {
 } from '@nestjs/common';
 import { ActionType } from '@prisma/client';
 import { ethers, isAddress } from 'ethers';
+import { BRIDGE_ABI } from '../../blockchain/abi/bridge.abi';
 import { PrismaService } from '../../database/prisma/prisma.service';
-
-// ABI subset (updated with indexed keywords to match on-chain events, prevents parse errors)
-const ABI = [
-  'constructor(bool isSource, address[] signers_, uint256 threshold_, uint256 timelockSeconds_)',
-  'error AlreadyApproved()',
-  'error AmountZero()',
-  'error BadThreshold()',
-  'error BurnProcessed()',
-  'error Canceled()',
-  'error EnforcedPause()',
-  'error Executed()',
-  'error Exists()',
-  'error ExpectedPause()',
-  'error LengthMismatch()',
-  'error NeedApprovals()',
-  'error NoAction()',
-  'error NoWrapped()',
-  'error NotSigner()',
-  'error NotSource()',
-  'error NotTarget()',
-  'error OwnableInvalidOwner(address owner)',
-  'error OwnableUnauthorizedAccount(address account)',
-  'error ReentrancyGuardReentrantCall()',
-  'error SafeERC20FailedOperation(address token)',
-  'error SrcMismatch()',
-  'error TgtMismatch()',
-  'error TimelockNotPassed()',
-  'error UsedId()',
-  'event ActionApproved(bytes32 indexed actionId, address indexed signer, uint256 approvals, uint256 threshold)',
-  'event ActionCanceled(bytes32 indexed actionId, address indexed caller)',
-  'event ActionExecuted(bytes32 indexed actionId)',
-  'event ActionProposed(bytes32 indexed actionId, uint8 actionType, address token, address to, uint256 amount)',
-  'event BurnInitiated(bytes32 indexed burnId, address indexed wrappedToken, address indexed from, address to, uint256 amount, uint256 sourceChainId, uint256 targetChainId)',
-  'event EmergencyPause(bool paused)',
-  'event Locked(bytes32 indexed depositId, address indexed token, address indexed from, address to, uint256 amount, uint256 sourceChainId, uint256 targetChainId)',
-  'event MintExecuted(bytes32 indexed depositId, address indexed token, address indexed to, uint256 amount)',
-  'event OwnershipTransferred(address indexed previousOwner, address indexed newOwner)',
-  'event Paused(address account)',
-  'event ReleaseExecuted(bytes32 indexed burnId, address indexed token, address indexed to, uint256 amount)',
-  'event SignersUpdated(address[] signers, uint256 threshold)',
-  'event TimelockUpdated(uint256 seconds_)',
-  'event Unpaused(address account)',
-  'event WrappedTokenDeployed(address indexed originalToken, address indexed wrappedToken, string name, string symbol, uint8 decimals)',
-  'function actions(bytes32) view returns (uint128 amount, uint64 sourceChainId, uint64 targetChainId, uint64 createdAt, address token, address to, uint32 approvals, uint8 actionType, bool executed, bool canceled)',
-  'function approveAction(bytes32 actionId)',
-  'function approvedBy(bytes32, address) view returns (bool)',
-  'function batchApprove(bytes32[] actionIds)',
-  'function batchExecute(bytes32[] actionIds, bytes32[] originalIds)',
-  'function burnWrapped(address originalToken, uint256 amount, address recipientOnSource, uint256 sourceChainId)',
-  'function cancelAction(bytes32 actionId)',
-  'function executeAction(bytes32 actionId, bytes32 originalId)',
-  'function getSigners() view returns (address[])',
-  'function isSigner(address) view returns (bool)',
-  'function isSourceChain() view returns (bool)',
-  'function lock(address token, uint256 amount, address recipient, uint256 targetChainId)',
-  'function nonce() view returns (uint64)',
-  'function owner() view returns (address)',
-  'function pause()',
-  'function paused() view returns (bool)',
-  'function processedIds(bytes32) view returns (bool)',
-  'function proposeMint(bytes32 depositId, address originalToken, address to, uint256 amount, uint256 sourceChainId, uint256 targetChainId)',
-  'function proposeRelease(bytes32 burnId, address originalToken, address to, uint256 amount, uint256 sourceChainId, uint256 targetChainId)',
-  'function renounceOwnership()',
-  'function setTimelock(uint256 seconds_)',
-  'function setWrappedTokenFactory(address factory)',
-  'function signers(uint256) view returns (address)',
-  'function thisChainId() view returns (uint64)',
-  'function threshold() view returns (uint256)',
-  'function timelockSeconds() view returns (uint64)',
-  'function transferOwnership(address newOwner)',
-  'function unpause()',
-  'function updateSigners(address[] signers_, uint256 threshold_)',
-  'function viewActionId(uint8 actionType, bytes32 originId) pure returns (bytes32)',
-  'function wrappedFor(address) view returns (address)',
-  'function wrappedTokenFactory() view returns (address)',
-];
 
 interface BridgeConfig {
   address: string;
@@ -410,7 +335,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
       `Scanning ${cfg.address} blocks ${fromBlock}-${latest} (${latest - fromBlock + 1} blocks)`,
     );
 
-    const iface = new ethers.Interface(ABI);
+    const iface = new ethers.Interface(BRIDGE_ABI);
 
     // Get all event topics we care about
     const eventTopics = [
@@ -510,6 +435,18 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         case 'SignersUpdated':
           await this.storeSignersUpdated(cfg, args, evt);
           break;
+        case 'OwnershipTransferred':
+          await this.storeOwnershipTransferred(cfg, args, evt);
+          break;
+        case 'Paused':
+          await this.storePaused(cfg, args, evt);
+          break;
+        case 'Unpaused':
+          await this.storeUnpaused(cfg, args, evt);
+          break;
+        case 'TokenMappingRegistered':
+          await this.storeTokenMappingRegistered(cfg, args, evt);
+          break;
         default:
           this.logger.debug(`Unknown event: ${eventName}`);
       }
@@ -565,14 +502,14 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         ? deployment.lastBlock + 1
         : cfg.startBlock!;
       if (fromBase > latest) return;
-      const iface = new ethers.Interface(ABI);
+      const iface = new ethers.Interface(BRIDGE_ABI);
       const chunk = Number(process.env.BACKFILL_BLOCK_CHUNK || 1500);
       this.logger.log(
         `Backfill ${cfg.address} chain ${cfg.chainId} from ${fromBase} -> ${latest}`,
       );
       for (let from = fromBase; from <= latest; from += chunk + 1) {
         const to = Math.min(from + chunk, latest);
-        for (const frag of ABI) {
+        for (const frag of BRIDGE_ABI) {
           const sigName = frag.split('(')[0].split(' ').pop() as string;
           const ev = iface.getEvent(sigName);
           if (!ev) continue;
@@ -633,10 +570,24 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
   private computeActionId(t: number, originId: string): string {
     try {
       const prefix = ethers.id('ACTION'); // bytes32
-      // Ensure originId is properly formatted
-      const normalizedOriginId = originId.startsWith('0x')
-        ? originId
-        : `0x${originId}`;
+
+      // Ensure originId is properly formatted as bytes32 (64 hex chars + 0x prefix)
+      let normalizedOriginId: string;
+      if (originId.startsWith('0x')) {
+        // Remove 0x prefix, pad to 64 chars, then add back 0x
+        const hex = originId.slice(2).padStart(64, '0');
+        normalizedOriginId = `0x${hex}`;
+      } else {
+        // Assume it's hex without prefix, pad to 64 chars, add 0x
+        const hex = originId.padStart(64, '0');
+        normalizedOriginId = `0x${hex}`;
+      }
+
+      // Validate the result is proper bytes32 format
+      if (normalizedOriginId.length !== 66) {
+        throw new Error(`Invalid bytes32 format: ${normalizedOriginId}`);
+      }
+
       // solidityPacked with types bytes32,uint8,bytes32
       const id = ethers.keccak256(
         ethers.solidityPacked(
@@ -646,7 +597,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
       );
       const result = id.toLowerCase();
       this.logger.debug(
-        `computeActionId: type=${t}, originId=${normalizedOriginId} -> actionId=${result}`,
+        `computeActionId: type=${t}, originId=${originId} -> normalized=${normalizedOriginId} -> actionId=${result}`,
       );
       return result;
     } catch (e) {
@@ -720,7 +671,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
 
   private async attachLive(cfg: BridgeConfig) {
     const provider = this.getProvider(cfg);
-    const contract = new ethers.Contract(cfg.address, ABI, provider);
+    const contract = new ethers.Contract(cfg.address, BRIDGE_ABI, provider);
     const handler = async (eventName: string, args: any[]) => {
       const evt = args[args.length - 1];
       await this.handleParsedEvent(cfg, eventName, args, evt);
@@ -959,7 +910,11 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         // Fallback: reconstruct from chain if ActionProposed handler lost race with this approval log (async listeners)
         try {
           const provider = this.getProvider(cfg);
-          const contract = new ethers.Contract(cfg.address, ABI, provider);
+          const contract = new ethers.Contract(
+            cfg.address,
+            BRIDGE_ABI,
+            provider,
+          );
           const onChain = await contract.actions(actionId);
           // createdAt != 0 implies action exists
           if (onChain && Number(onChain.createdAt || onChain[3]) !== 0) {
@@ -1320,6 +1275,62 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async storeOwnershipTransferred(
+    cfg: BridgeConfig,
+    args: any,
+    evt: any,
+  ) {
+    try {
+      const [previousOwner, newOwner] = args;
+      this.logger.log(
+        `OwnershipTransferred: ${previousOwner} -> ${newOwner} on ${cfg.address}:${cfg.chainId}`,
+      );
+      // Note: No database model for this event yet, just logging
+    } catch (e) {
+      this.logger.error('OwnershipTransferred store failed', e as any);
+    }
+  }
+
+  private async storePaused(cfg: BridgeConfig, args: any, evt: any) {
+    try {
+      const [account] = args;
+      this.logger.log(
+        `Paused by account: ${account} on ${cfg.address}:${cfg.chainId}`,
+      );
+      // Note: No database model for this event yet, just logging
+    } catch (e) {
+      this.logger.error('Paused store failed', e as any);
+    }
+  }
+
+  private async storeUnpaused(cfg: BridgeConfig, args: any, evt: any) {
+    try {
+      const [account] = args;
+      this.logger.log(
+        `Unpaused by account: ${account} on ${cfg.address}:${cfg.chainId}`,
+      );
+      // Note: No database model for this event yet, just logging
+    } catch (e) {
+      this.logger.error('Unpaused store failed', e as any);
+    }
+  }
+
+  private async storeTokenMappingRegistered(
+    cfg: BridgeConfig,
+    args: any,
+    evt: any,
+  ) {
+    try {
+      const [wrapped, original] = args;
+      this.logger.log(
+        `TokenMappingRegistered: wrapped=${wrapped}, original=${original} on ${cfg.address}:${cfg.chainId}`,
+      );
+      // Note: No database model for this event yet, just logging
+    } catch (e) {
+      this.logger.error('TokenMappingRegistered store failed', e as any);
+    }
+  }
+
   async pendingActions(limit = 50) {
     return this.prisma.action.findMany({
       where: { executed: false, canceled: false },
@@ -1477,6 +1488,183 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
       computedActionId: computed,
       prefix: ethers.id('ACTION'),
     };
+  }
+
+  // Function to re-link actions that may have failed due to actionId computation issues
+  async repairActionLinks() {
+    try {
+      this.logger.log('Starting action link repair process...');
+
+      // Find actions without originId
+      const unlinkedActions = await this.prisma.action.findMany({
+        where: {
+          originId: null,
+        },
+      });
+
+      this.logger.log(`Found ${unlinkedActions.length} unlinked actions`);
+
+      let repairedCount = 0;
+      for (const action of unlinkedActions) {
+        try {
+          // Try reverse linking with current actionId
+          await this.reverseLinkAction(action.actionId);
+
+          // Check if it was successfully linked
+          const updated = await this.prisma.action.findUnique({
+            where: { actionId: action.actionId },
+          });
+
+          if (updated?.originId) {
+            repairedCount++;
+            this.logger.log(
+              `Repaired action ${action.actionId} -> origin ${updated.originId}`,
+            );
+          }
+        } catch (e) {
+          this.logger.warn(
+            `Failed to repair action ${action.actionId}: ${(e as Error).message}`,
+          );
+        }
+      }
+
+      this.logger.log(
+        `Repair completed: ${repairedCount}/${unlinkedActions.length} actions repaired`,
+      );
+
+      return {
+        totalUnlinked: unlinkedActions.length,
+        repaired: repairedCount,
+        failed: unlinkedActions.length - repairedCount,
+      };
+    } catch (e) {
+      this.logger.error(`repairActionLinks failed: ${(e as Error).message}`);
+      throw e;
+    }
+  }
+
+  // Function to regenerate expectedActionId for all origin events
+  async regenerateExpectedActionIds() {
+    try {
+      this.logger.log('Starting expectedActionId regeneration...');
+
+      // Regenerate for LockedEvents
+      const lockedEvents = await this.prisma.lockedEvent.findMany();
+      let lockedUpdated = 0;
+
+      for (const event of lockedEvents) {
+        const newExpectedActionId = this.computeActionId(0, event.depositId);
+        if (
+          newExpectedActionId &&
+          newExpectedActionId !== event.expectedActionId
+        ) {
+          await this.prisma.lockedEvent.update({
+            where: { depositId: event.depositId },
+            data: { expectedActionId: newExpectedActionId },
+          });
+          lockedUpdated++;
+          this.logger.debug(
+            `Updated LockedEvent ${event.depositId}: ${event.expectedActionId} -> ${newExpectedActionId}`,
+          );
+        }
+      }
+
+      // Regenerate for BurnInitiatedEvents
+      const burnEvents = await this.prisma.burnInitiatedEvent.findMany();
+      let burnUpdated = 0;
+
+      for (const event of burnEvents) {
+        const newExpectedActionId = this.computeActionId(1, event.burnId);
+        if (
+          newExpectedActionId &&
+          newExpectedActionId !== event.expectedActionId
+        ) {
+          await this.prisma.burnInitiatedEvent.update({
+            where: { burnId: event.burnId },
+            data: { expectedActionId: newExpectedActionId },
+          });
+          burnUpdated++;
+          this.logger.debug(
+            `Updated BurnInitiatedEvent ${event.burnId}: ${event.expectedActionId} -> ${newExpectedActionId}`,
+          );
+        }
+      }
+
+      this.logger.log(
+        `Regeneration completed: ${lockedUpdated} locked events, ${burnUpdated} burn events updated`,
+      );
+
+      // After regenerating, try to repair links again
+      const repairResult = await this.repairActionLinks();
+
+      return {
+        lockedEventsUpdated: lockedUpdated,
+        burnEventsUpdated: burnUpdated,
+        repairResult,
+      };
+    } catch (e) {
+      this.logger.error(
+        `regenerateExpectedActionIds failed: ${(e as Error).message}`,
+      );
+      throw e;
+    }
+  }
+  async testActionIdConsistency(type: number, originId: string) {
+    const localActionId = this.computeActionId(type, originId);
+
+    try {
+      // Test with first available contract
+      const cfg = this.contracts[0];
+      if (!cfg) {
+        this.logger.error('No bridge contract configured for testing');
+        return { error: 'No bridge contract configured' };
+      }
+
+      const provider = this.getProvider(cfg);
+      const contract = new ethers.Contract(cfg.address, BRIDGE_ABI, provider);
+
+      // Normalize originId to bytes32 format for contract call (same as computeActionId)
+      let normalizedOriginId: string;
+      if (originId.startsWith('0x')) {
+        const hex = originId.slice(2).padStart(64, '0');
+        normalizedOriginId = `0x${hex}`;
+      } else {
+        const hex = originId.padStart(64, '0');
+        normalizedOriginId = `0x${hex}`;
+      }
+
+      // Call smart contract viewActionId function
+      const contractActionId = await contract.viewActionId(
+        type,
+        normalizedOriginId,
+      );
+
+      const result = {
+        type,
+        originalOriginId: originId,
+        normalizedOriginId,
+        localActionId: localActionId.toLowerCase(),
+        contractActionId: contractActionId.toLowerCase(),
+        match: localActionId.toLowerCase() === contractActionId.toLowerCase(),
+        bridgeAddress: cfg.address,
+        chainId: cfg.chainId,
+      };
+
+      this.logger.log(
+        `ActionId test result: ${JSON.stringify(result, null, 2)}`,
+      );
+      return result;
+    } catch (e) {
+      this.logger.error(
+        `testActionIdConsistency failed: ${(e as Error).message}`,
+      );
+      return {
+        type,
+        originId,
+        localActionId,
+        error: (e as Error).message,
+      };
+    }
   }
 
   private async watchdogTick() {

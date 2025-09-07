@@ -89,4 +89,22 @@ export class RelayerController {
   ) {
     return this.relayer.debugComputeActionId(Number(type), originId);
   }
+
+  @Get('test/action-id/:type/:originId')
+  testActionId(
+    @Param('type') type: string,
+    @Param('originId') originId: string,
+  ) {
+    return this.relayer.testActionIdConsistency(Number(type), originId);
+  }
+
+  @Get('repair/links')
+  repairLinks() {
+    return this.relayer.repairActionLinks();
+  }
+
+  @Get('repair/regenerate-action-ids')
+  regenerateActionIds() {
+    return this.relayer.regenerateExpectedActionIds();
+  }
 }
