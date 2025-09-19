@@ -28,6 +28,9 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
   private watchdogInterval?: NodeJS.Timeout;
   private scanInterval?: NodeJS.Timeout;
   private stateLocks = new Map<string, Promise<void>>();
+  // Retry buffers for eventual consistency between origin and action events
+  private pendingLinkRetryCounts = new Map<string, number>();
+  private pendingReverseLinkRetryCounts = new Map<string, number>();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -294,9 +297,45 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
   private getProvider(cfg: BridgeConfig) {
     const key = this.providerKey(cfg);
     if (!this.providers[key]) {
-      this.providers[key] = new ethers.JsonRpcProvider(cfg.rpcUrl);
+      // Bind provider to expected chain id to avoid cross-network mismatches
+      this.providers[key] = new ethers.JsonRpcProvider(cfg.rpcUrl, cfg.chainId);
+      // Optional: tune polling interval via env for load vs freshness tradeoff
+      const pollingMs = Number(process.env.RELAYER_POLLING_INTERVAL_MS || 4000);
+      try {
+        (this.providers[key] as any).pollingInterval = pollingMs;
+      } catch {}
     }
     return this.providers[key];
+  }
+
+  private async validateProviderAndContract(
+    cfg: BridgeConfig,
+  ): Promise<boolean> {
+    try {
+      const provider = this.getProvider(cfg);
+      const net = await provider.getNetwork();
+      if (Number(net.chainId) !== Number(cfg.chainId)) {
+        this.logger.error(
+          `Provider chainId mismatch for ${cfg.rpcUrl}. Expected ${cfg.chainId} but got ${Number(
+            net.chainId,
+          )}`,
+        );
+        return false;
+      }
+      const code = await provider.getCode(cfg.address);
+      if (!code || code === '0x') {
+        this.logger.error(
+          `No contract code at ${cfg.address} on chain ${cfg.chainId}. Check BRIDGE_ADDRESSES and RPC_URLS.`,
+        );
+        return false;
+      }
+      return true;
+    } catch (e) {
+      this.logger.error(
+        `validateProviderAndContract failed for ${cfg.address}:${cfg.chainId}: ${(e as Error).message}`,
+      );
+      return false;
+    }
   }
 
   // Incremental scanning like Validator to catch missed events
@@ -460,6 +499,13 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
   private async initListeners() {
     for (const cfg of this.contracts) {
       try {
+        const ok = await this.validateProviderAndContract(cfg);
+        if (!ok) {
+          this.logger.error(
+            `Skipping listener init for ${cfg.address}:${cfg.chainId} due to provider/contract validation failure`,
+          );
+          continue;
+        }
         await this.prisma.bridgeDeployment.upsert({
           where: {
             bridgeAddress_chainId: {
@@ -684,6 +730,8 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         });
       }
     };
+    // Defensive: remove existing listeners if any to avoid duplicate handlers after reconnection
+    contract.removeAllListeners?.();
     contract.on('Locked', (...a) => handler('Locked', a));
     contract.on('BurnInitiated', (...a) => handler('BurnInitiated', a));
     contract.on('MintExecuted', (...a) => handler('MintExecuted', a));
@@ -731,7 +779,13 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
       });
       // Attempt to update related Action if proposed after we processed this origin
       if (expectedActionId) {
-        await this.linkOriginToAction(expectedActionId, depositIdLc);
+        const linked = await this.linkOriginToAction(
+          expectedActionId,
+          depositIdLc,
+        );
+        if (!linked) {
+          this.scheduleLinkRetry('origin', expectedActionId, depositIdLc);
+        }
       }
     } catch (e) {
       this.logger.error('Locked store failed', e as any);
@@ -773,7 +827,13 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         } as any,
       });
       if (expectedActionId) {
-        await this.linkOriginToAction(expectedActionId, burnIdLc);
+        const linked = await this.linkOriginToAction(
+          expectedActionId,
+          burnIdLc,
+        );
+        if (!linked) {
+          this.scheduleLinkRetry('origin', expectedActionId, burnIdLc);
+        }
       }
     } catch (e) {
       this.logger.error('BurnInitiated store failed', e as any);
@@ -872,7 +932,10 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         },
       });
       // Try linking this action to an origin event if its expectedActionId matches
-      await this.reverseLinkAction(actionIdLc);
+      const linked = await this.reverseLinkAction(actionIdLc);
+      if (!linked) {
+        this.scheduleLinkRetry('action', actionIdLc);
+      }
     } catch (e) {
       this.logger.error('ActionProposed store failed', e as any);
     }
@@ -1031,7 +1094,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         this.logger.debug(
           `linkOriginToAction: action not found ${expectedActionId}`,
         );
-        return;
+        return false;
       }
 
       // Fill originId and attempt to update chain ids if we can infer from origin event
@@ -1060,7 +1123,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
 
       if (!lock && !burn) {
         this.logger.warn(`linkOriginToAction: no origin found for ${originId}`);
-        return;
+        return false;
       }
 
       await this.prisma.action.update({
@@ -1075,8 +1138,10 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
       this.logger.debug(
         `linkOriginToAction: linked ${expectedActionId} to origin ${originId}`,
       );
+      return true;
     } catch (e) {
       this.logger.error('linkOriginToAction failed', e as any);
+      return false;
     }
   }
 
@@ -1097,7 +1162,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         this.logger.debug(
           `reverseLinkAction: no origin found for action ${actionId}`,
         );
-        return;
+        return false;
       }
       const sourceChainId = lock?.sourceChainId ?? burn?.sourceChainId;
       const targetChainId = lock?.targetChainId ?? burn?.targetChainId;
@@ -1118,9 +1183,59 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
       this.logger.debug(
         `reverseLinkAction: successfully linked ${actionId} to origin ${origin}`,
       );
+      return true;
     } catch (e) {
       this.logger.error('reverseLinkAction failed', e as any);
+      return false;
     }
+  }
+
+  private scheduleLinkRetry(
+    kind: 'origin' | 'action',
+    actionId: string,
+    originId?: string,
+  ) {
+    const key = kind === 'origin' ? `${actionId}:${originId}` : actionId;
+    const counterMap =
+      kind === 'origin'
+        ? this.pendingLinkRetryCounts
+        : this.pendingReverseLinkRetryCounts;
+    const attempt = (counterMap.get(key) || 0) + 1;
+    const max = Number(process.env.LINK_RETRY_MAX_ATTEMPTS || 5);
+    if (attempt > max) {
+      this.logger.warn(
+        `Link retry exhausted (${attempt - 1}/${max}) for ${kind} key=${key}`,
+      );
+      counterMap.delete(key);
+      return;
+    }
+    counterMap.set(key, attempt);
+    const baseDelay = Number(process.env.LINK_RETRY_BASE_DELAY_MS || 1500);
+    const delay = Math.min(baseDelay * Math.pow(2, attempt - 1), 30000);
+    setTimeout(async () => {
+      try {
+        if (kind === 'origin' && originId) {
+          const linked = await this.linkOriginToAction(actionId, originId);
+          if (linked) {
+            counterMap.delete(key);
+            return;
+          }
+        } else {
+          const linked = await this.reverseLinkAction(actionId);
+          if (linked) {
+            counterMap.delete(key);
+            return;
+          }
+        }
+        // schedule next
+        this.scheduleLinkRetry(kind, actionId, originId);
+      } catch (e) {
+        this.logger.debug(
+          `scheduleLinkRetry error for ${key}: ${(e as Error).message}`,
+        );
+        this.scheduleLinkRetry(kind, actionId, originId);
+      }
+    }, delay).unref?.();
   }
   private async storeActionExecuted(cfg: BridgeConfig, args: any, evt: any) {
     try {
@@ -1675,6 +1790,21 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         await this.updateLastBlockSafely(cfg, latest);
       } catch (e) {
         this.logger.error('watchdogTick item', e as any);
+        // Attempt provider refresh on failures
+        try {
+          const key = this.providerKey(cfg);
+          this.providers[key]?.destroy?.();
+          delete this.providers[key];
+          await this.validateProviderAndContract(cfg);
+          await this.attachLive(cfg);
+          this.logger.warn(
+            `watchdogTick: provider refreshed for ${cfg.address}:${cfg.chainId}`,
+          );
+        } catch (e2) {
+          this.logger.error(
+            `watchdogTick: provider refresh failed for ${cfg.address}:${cfg.chainId}: ${(e2 as Error).message}`,
+          );
+        }
       }
     }
   }
