@@ -27,10 +27,21 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
   private stopped = false;
   private watchdogInterval?: NodeJS.Timeout;
   private scanInterval?: NodeJS.Timeout;
+  private repairInterval?: NodeJS.Timeout; // <--- Thêm interval tự động sửa link
+  private heartbeatInterval?: NodeJS.Timeout; // <--- Thêm heartbeat monitoring
   private stateLocks = new Map<string, Promise<void>>();
   // Retry buffers for eventual consistency between origin and action events
   private pendingLinkRetryCounts = new Map<string, number>();
   private pendingReverseLinkRetryCounts = new Map<string, number>();
+  // Connection health tracking
+  private connectionHealth = new Map<
+    string,
+    {
+      lastSuccessfulCall: number;
+      consecutiveFailures: number;
+      isHealthy: boolean;
+    }
+  >();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -249,6 +260,28 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         ),
       intervalMs,
     ).unref();
+
+    // Tự động hóa sửa link action mỗi 10 phút (hoặc cấu hình qua env)
+    const repairMs = Number(process.env.RELAYER_REPAIR_INTERVAL_MS || 600000); // 10 phút mặc định
+    this.repairInterval = setInterval(
+      () =>
+        this.repairActionLinks().catch((err) =>
+          this.logger.error('auto repairActionLinks', err),
+        ),
+      repairMs,
+    ).unref();
+
+    // Start heartbeat monitoring for connection health
+    const heartbeatMs = Number(
+      process.env.RELAYER_HEARTBEAT_INTERVAL_MS || 60000,
+    ); // 1 phút mặc định
+    this.heartbeatInterval = setInterval(
+      () =>
+        this.heartbeatTick().catch((err) =>
+          this.logger.error('heartbeat tick', err),
+        ),
+      heartbeatMs,
+    ).unref();
   }
 
   async onModuleDestroy() {
@@ -263,6 +296,14 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     if (this.scanInterval) {
       clearInterval(this.scanInterval);
       this.scanInterval = undefined;
+    }
+    if (this.repairInterval) {
+      clearInterval(this.repairInterval);
+      this.repairInterval = undefined;
+    }
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = undefined;
     }
 
     // Wait for all pending state updates to complete
@@ -299,11 +340,26 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     if (!this.providers[key]) {
       // Bind provider to expected chain id to avoid cross-network mismatches
       this.providers[key] = new ethers.JsonRpcProvider(cfg.rpcUrl, cfg.chainId);
-      // Optional: tune polling interval via env for load vs freshness tradeoff
+
+      // Configure connection settings for better stability
       const pollingMs = Number(process.env.RELAYER_POLLING_INTERVAL_MS || 4000);
+      const timeoutMs = Number(process.env.RELAYER_RPC_TIMEOUT_MS || 30000);
+      const retryCount = Number(process.env.RELAYER_RPC_RETRY_COUNT || 3);
+
       try {
         (this.providers[key] as any).pollingInterval = pollingMs;
+        // Set timeout for RPC calls
+        (this.providers[key] as any).timeout = timeoutMs;
+        // Configure retry mechanism
+        (this.providers[key] as any).retryCount = retryCount;
       } catch {}
+
+      // Initialize connection health tracking
+      this.connectionHealth.set(key, {
+        lastSuccessfulCall: Date.now(),
+        consecutiveFailures: 0,
+        isHealthy: true,
+      });
     }
     return this.providers[key];
   }
@@ -355,8 +411,27 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async scanBridgeEvents(cfg: BridgeConfig) {
+    const key = this.providerKey(cfg);
+    const health = this.connectionHealth.get(key);
+
+    // Skip scanning if connection is unhealthy
+    if (health && !health.isHealthy) {
+      this.logger.warn(`Skipping scan for ${key} - connection unhealthy`);
+      return;
+    }
+
     const provider = this.getProvider(cfg);
-    const latest = await provider.getBlockNumber();
+    let latest: number;
+
+    try {
+      latest = await provider.getBlockNumber();
+      this.updateConnectionHealth(key, true);
+    } catch (e) {
+      this.updateConnectionHealth(key, false);
+      this.logger.error(`Failed to get latest block for ${key}:`, e);
+      throw e;
+    }
+
     const range = Number(process.env.RELAYER_SCAN_RANGE_BLOCKS || 1000);
 
     let fromBlock: number;
@@ -1465,7 +1540,24 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
 
   async health() {
     const deployments = await this.prisma.bridgeDeployment.findMany();
-    return { deployments, count: deployments.length };
+
+    // Add connection health information
+    const connectionStatus = Array.from(this.connectionHealth.entries()).map(
+      ([key, health]) => ({
+        key,
+        isHealthy: health.isHealthy,
+        lastSuccessfulCall: new Date(health.lastSuccessfulCall).toISOString(),
+        consecutiveFailures: health.consecutiveFailures,
+        timeSinceLastCall: Date.now() - health.lastSuccessfulCall,
+      }),
+    );
+
+    return {
+      deployments,
+      count: deployments.length,
+      connections: connectionStatus,
+      overallHealth: connectionStatus.every((conn) => conn.isHealthy),
+    };
   }
 
   async getAction(id: string) {
@@ -1610,6 +1702,24 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     try {
       this.logger.log('Starting action link repair process...');
 
+      // Check connection health before starting repair
+      const unhealthyConnections = Array.from(this.connectionHealth.entries())
+        .filter(([_, health]) => !health.isHealthy)
+        .map(([key, _]) => key);
+
+      if (unhealthyConnections.length > 0) {
+        this.logger.warn(
+          `Skipping repair due to unhealthy connections: ${unhealthyConnections.join(', ')}`,
+        );
+        return {
+          totalUnlinked: 0,
+          repaired: 0,
+          failed: 0,
+          skipped: true,
+          reason: 'Unhealthy connections detected',
+        };
+      }
+
       // Find actions without originId
       const unlinkedActions = await this.prisma.action.findMany({
         where: {
@@ -1651,6 +1761,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         totalUnlinked: unlinkedActions.length,
         repaired: repairedCount,
         failed: unlinkedActions.length - repairedCount,
+        skipped: false,
       };
     } catch (e) {
       this.logger.error(`repairActionLinks failed: ${(e as Error).message}`);
@@ -1788,8 +1899,10 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         const provider = this.getProvider(cfg);
         const latest = await provider.getBlockNumber();
         await this.updateLastBlockSafely(cfg, latest);
+        this.updateConnectionHealth(this.providerKey(cfg), true);
       } catch (e) {
         this.logger.error('watchdogTick item', e as any);
+        this.updateConnectionHealth(this.providerKey(cfg), false);
         // Attempt provider refresh on failures
         try {
           const key = this.providerKey(cfg);
@@ -1806,6 +1919,96 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
           );
         }
       }
+    }
+  }
+
+  // New method for connection health monitoring
+  private updateConnectionHealth(key: string, success: boolean) {
+    const health = this.connectionHealth.get(key) || {
+      lastSuccessfulCall: Date.now(),
+      consecutiveFailures: 0,
+      isHealthy: true,
+    };
+
+    if (success) {
+      health.lastSuccessfulCall = Date.now();
+      health.consecutiveFailures = 0;
+      health.isHealthy = true;
+    } else {
+      health.consecutiveFailures++;
+      const maxFailures = Number(
+        process.env.RELAYER_MAX_CONSECUTIVE_FAILURES || 5,
+      );
+      health.isHealthy = health.consecutiveFailures < maxFailures;
+
+      if (!health.isHealthy) {
+        this.logger.warn(
+          `Connection unhealthy for ${key}: ${health.consecutiveFailures} consecutive failures`,
+        );
+      }
+    }
+
+    this.connectionHealth.set(key, health);
+  }
+
+  // New method for heartbeat monitoring
+  private async heartbeatTick() {
+    if (this.stopped) return;
+
+    for (const cfg of this.contracts) {
+      const key = this.providerKey(cfg);
+      const health = this.connectionHealth.get(key);
+
+      if (!health) continue;
+
+      // Check if connection has been idle too long
+      const idleTimeout = Number(process.env.RELAYER_IDLE_TIMEOUT_MS || 300000); // 5 phút
+      const timeSinceLastCall = Date.now() - health.lastSuccessfulCall;
+
+      if (timeSinceLastCall > idleTimeout) {
+        this.logger.warn(
+          `Connection idle for ${key}, performing health check...`,
+        );
+
+        try {
+          const provider = this.getProvider(cfg);
+          await provider.getBlockNumber();
+          this.updateConnectionHealth(key, true);
+          this.logger.debug(`Health check passed for ${key}`);
+        } catch (e) {
+          this.updateConnectionHealth(key, false);
+          this.logger.error(`Health check failed for ${key}:`, e);
+
+          // Force provider refresh if health check fails
+          await this.refreshProvider(cfg);
+        }
+      }
+    }
+  }
+
+  // New method to refresh provider connection
+  private async refreshProvider(cfg: BridgeConfig) {
+    try {
+      const key = this.providerKey(cfg);
+      this.logger.log(`Refreshing provider for ${key}...`);
+
+      // Destroy existing provider
+      this.providers[key]?.destroy?.();
+      delete this.providers[key];
+
+      // Reset connection health
+      this.connectionHealth.delete(key);
+
+      // Recreate provider
+      await this.validateProviderAndContract(cfg);
+      await this.attachLive(cfg);
+
+      this.logger.log(`Provider refreshed successfully for ${key}`);
+    } catch (e) {
+      this.logger.error(
+        `Failed to refresh provider for ${cfg.address}:${cfg.chainId}:`,
+        e,
+      );
     }
   }
 }
