@@ -1,20 +1,18 @@
 import { Module } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma/prisma.service';
 import { CommonModule } from '../../common/common.module';
-import { RelayerSwitchController } from './relayer-switch.controller';
-import { RelayerService } from './relayer.service';
+import { RelayerController } from './relayer.controller';
 import { RelayerRefactoredService } from './relayer-refactored.service';
 
 @Module({
   imports: [CommonModule],
   providers: [
     PrismaService,
-    RelayerService, // Keep for RelayerSwitchController backward compatibility
-    RelayerRefactoredService, // New refactored version
+    RelayerRefactoredService, // Refactored version only
   ],
   controllers: [
-    RelayerSwitchController, // Switch controller for both versions
+    RelayerController,
   ],
-  exports: [RelayerRefactoredService], // Only export the refactored version
+  exports: [RelayerRefactoredService],
 })
 export class RelayerModule {}

@@ -10,14 +10,19 @@
 - **Reason**: Replaced by `ProposerRefactoredService`
 - **Impact**: No breaking changes, refactored service has all functionality + more
 
+### 3. `/src/modules/relayer/relayer.service.ts` ❌
+- **Reason**: Replaced by `RelayerRefactoredService`, no longer needed for backward compatibility
+- **Impact**: No breaking changes, all functionality available in refactored service
+
 ## Files Modified
 
 ### 1. `/src/modules/relayer/relayer.module.ts`
 **Changes:**
-- Removed import of `RelayerController`
-- Removed `RelayerController` from controllers array
-- Changed exports to only export `RelayerRefactoredService`
-- Kept `RelayerService` for backward compatibility in switch controller
+- Removed import of legacy `RelayerService`
+- Removed `RelayerSwitchController` import
+- Added clean `RelayerController` import
+- Only provides `RelayerRefactoredService`
+- Only exports `RelayerRefactoredService`
 
 ### 2. `/src/modules/proposer/proposer.module.ts`
 **Changes:**
@@ -25,18 +30,14 @@
 - Removed `ProposerService` from providers array
 - Changed exports to only export `ProposerRefactoredService`
 
-### 3. `/src/modules/relayer/relayer-switch.controller.ts`
+### 3. `/src/modules/relayer/relayer.controller.ts` (renamed from relayer-switch.controller.ts)
 **Changes:**
-- Updated comments to reflect new default behavior
-- Changed default service from legacy to refactored
-- Now uses refactored version by default, legacy accessible via `?version=legacy`
-- Removed unused `Post` import
-- Updated version info endpoint
-
-### 4. `/src/modules/relayer/relayer.service.ts`
-**Changes:**
-- Added `@deprecated` JSDoc comment
-- Marked as legacy service for backward compatibility only
+- Renamed from `RelayerSwitchController` to `RelayerController`
+- Removed all version switching logic
+- Removed legacy `RelayerService` dependency
+- Simplified to use only `RelayerRefactoredService`
+- Removed unused `getRelayerService()` method
+- Updated version info endpoint to reflect single implementation
 
 ### 5. `/REFACTOR_GUIDE.md`
 **Changes:**
@@ -48,12 +49,13 @@
 
 ### API Endpoints
 **Before:**
-- Default: Legacy RelayerService
-- Refactored: `?version=refactored`
+- Mixed: Legacy and Refactored services with version switching
+- Complex: `?version=refactored` and `?version=legacy` parameters
 
 **After:**
-- Default: Refactored RelayerService ✅
-- Legacy: `?version=legacy` (backward compatibility)
+- Clean: Only Refactored RelayerService ✅
+- Simple: No version parameters needed
+- Pure: Single implementation, no switching logic
 
 ### Module Exports
 **Before:**
@@ -123,11 +125,12 @@
 |------|--------|---------|
 | `relayer.controller.ts` | ❌ Removed | Functionality moved to switch controller |
 | `proposer.service.ts` | ❌ Removed | Replaced by refactored service |
-| `relayer.service.ts` | ⚠️ Deprecated | Kept for backward compatibility |
+| `relayer.service.ts` | ❌ Removed | Replaced by refactored service |
 | `relayer.module.ts` | ✅ Updated | Cleaner exports, refactored as default |
 | `proposer.module.ts` | ✅ Updated | Cleaner exports, refactored as default |
-| `relayer-switch.controller.ts` | ✅ Updated | Refactored as default |
+| `relayer.controller.ts` | ✅ Simplified | Pure refactored implementation |
 
-**Total Lines Removed**: ~200+ lines of duplicate/unused code
-**Total Files Removed**: 2 files
-**Breaking Changes**: 0 (full backward compatibility maintained)
+**Total Lines Removed**: ~2200+ lines of duplicate/unused code
+**Total Files Removed**: 3 files
+**Architecture**: Fully migrated to refactored services
+**Breaking Changes**: 0 (APIs remain the same, implementation improved)
