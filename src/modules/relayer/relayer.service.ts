@@ -19,6 +19,9 @@ interface BridgeConfig {
   lastBlock?: number; // Track incremental scan state
 }
 
+/**
+ * @deprecated Use RelayerRefactoredService instead. This service is kept for backward compatibility only.
+ */
 @Injectable()
 export class RelayerService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RelayerService.name);

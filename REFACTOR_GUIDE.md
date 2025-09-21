@@ -52,37 +52,37 @@ Dự án đã được refactor để tách nhỏ `RelayerService` và `Proposer
 
 ## Cách sử dụng
 
-### 1. Backward Compatibility
+### 1. Sử dụng Refactored Services
 
-Các service cũ vẫn hoạt động bình thường:
 ```typescript
-// Vẫn hoạt động như cũ
+// Sử dụng version refactored (recommended)
+@Injectable()
+export class SomeService {
+  constructor(private relayer: RelayerRefactoredService) {}
+}
+```
+
+### 2. Backward Compatibility
+
+Legacy services vẫn có sẵn nếu cần:
+```typescript
+// Chỉ sử dụng khi cần backward compatibility
 @Injectable()
 export class SomeService {
   constructor(private relayer: RelayerService) {}
 }
 ```
 
-### 2. Sử dụng version mới
+### 3. API Usage
 
-```typescript
-// Sử dụng version refactored
-@Injectable()  
-export class SomeService {
-  constructor(private relayer: RelayerRefactoredService) {}
-}
-```
-
-### 3. API Switching
-
-Có thể test cả 2 version qua API:
+Mặc định sử dụng refactored version:
 
 ```bash
-# Legacy version
+# Refactored version (default)
 GET /relayer/health
 
-# Refactored version  
-GET /relayer/health?version=refactored
+# Legacy version (backward compatibility)
+GET /relayer/health?version=legacy
 
 # Version info
 GET /relayer/version/info

@@ -1,10 +1,10 @@
-import { Controller, Get, Param, Query, Post } from '@nestjs/common';
+import { Controller, Get, Param, Query } from '@nestjs/common';
 import { RelayerService } from './relayer.service';
 import { RelayerRefactoredService } from './relayer-refactored.service';
 
 /**
- * Controller để switch giữa implementation cũ và mới
- * Sử dụng query parameter ?version=refactored để dùng version mới
+ * Controller cho Relayer service với backward compatibility
+ * Mặc định sử dụng refactored version, legacy version vẫn có thể truy cập qua ?version=legacy
  */
 @Controller('relayer')
 export class RelayerSwitchController {
@@ -14,7 +14,7 @@ export class RelayerSwitchController {
   ) {}
 
   private getRelayerService(version?: string) {
-    return version === 'refactored' ? this.refactoredRelayer : this.legacyRelayer;
+    return version === 'legacy' ? this.legacyRelayer : this.refactoredRelayer;
   }
 
   @Get('pending-actions')
@@ -142,22 +142,25 @@ export class RelayerSwitchController {
   versionInfo() {
     return {
       versions: {
-        legacy: {
-          name: 'Legacy RelayerService',
-          description: 'Original monolithic implementation',
-          active: true,
-        },
         refactored: {
           name: 'Refactored RelayerService',
           description: 'Modular implementation with separated concerns',
           active: true,
+          default: true,
+        },
+        legacy: {
+          name: 'Legacy RelayerService',
+          description: 'Original monolithic implementation (for backward compatibility)',
+          active: true,
+          default: false,
         },
       },
       usage: {
-        legacy: 'Use without version parameter or ?version=legacy',
-        refactored: 'Use ?version=refactored',
+        default: 'Refactored version is used by default',
+        legacy: 'Use ?version=legacy for backward compatibility',
+        refactored: 'Use without version parameter (default) or ?version=refactored',
       },
-      recommendation: 'Use refactored version for new development',
+      recommendation: 'Refactored version is now the default and recommended implementation',
     };
   }
 }
