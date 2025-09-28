@@ -1,9 +1,15 @@
 import { Controller, Get, Param, Query } from '@nestjs/common';
+import { AlertingService } from '../../common/services/alerting.service';
+import { EventQueueService } from '../../common/services/event-queue.service';
 import { RelayerService } from './relayer.service';
 
 @Controller('relayer')
 export class RelayerController {
-  constructor(private readonly relayer: RelayerService) {}
+  constructor(
+    private readonly relayer: RelayerService,
+    private readonly eventQueue: EventQueueService,
+    private readonly alerting: AlertingService,
+  ) {}
 
   @Get('pending-actions')
   pending(@Query('limit') limit?: string) {
@@ -106,5 +112,35 @@ export class RelayerController {
   @Get('repair/regenerate-action-ids')
   regenerateActionIds() {
     return this.relayer.regenerateExpectedActionIds();
+  }
+
+  @Get('debug/unlinked-actions')
+  getUnlinkedActions(@Query('limit') limit?: string) {
+    return this.relayer.getUnlinkedActions(limit ? Number(limit) : 100);
+  }
+
+  @Get('debug/link-status')
+  getLinkStatus() {
+    return this.relayer.getLinkStatus();
+  }
+
+  @Get('debug/queue-status')
+  getQueueStatus() {
+    return this.eventQueue.getQueueStatus();
+  }
+
+  @Get('debug/queue-items')
+  getQueueItems(@Query('limit') limit?: string) {
+    return this.eventQueue.getQueueItems(limit ? Number(limit) : 50);
+  }
+
+  @Get('debug/alerting-status')
+  getAlertingStatus() {
+    return this.alerting.getAlertingStatus();
+  }
+
+  @Get('debug/database-io-stats')
+  getDatabaseIoStats() {
+    return this.relayer.getDatabaseIoStats();
   }
 }

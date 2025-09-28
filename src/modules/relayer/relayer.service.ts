@@ -8,6 +8,17 @@ import {
 import { ActionType } from '@prisma/client';
 import { ethers, isAddress } from 'ethers';
 import { BRIDGE_ABI } from '../../blockchain/abi/bridge.abi';
+import { AlertingService } from '../../common/services/alerting.service';
+import { EventQueueService } from '../../common/services/event-queue.service';
+import {
+  ErrorCode,
+  StructuredLoggerService,
+} from '../../common/services/structured-logger.service';
+import {
+  QueueItem,
+  QueueItemType,
+  QueueProcessor,
+} from '../../common/types/queue.types';
 import { PrismaService } from '../../database/prisma/prisma.service';
 
 interface BridgeConfig {
@@ -15,12 +26,16 @@ interface BridgeConfig {
   chainId: number;
   isSourceChain: boolean;
   rpcUrl: string;
+  rpcUrls?: string[]; // Multiple RPC endpoints for fallback
   startBlock?: number;
   lastBlock?: number; // Track incremental scan state
+  currentRpcIndex?: number; // Track which RPC we're currently using
 }
 
 @Injectable()
-export class RelayerService implements OnModuleInit, OnModuleDestroy {
+export class RelayerService
+  implements OnModuleInit, OnModuleDestroy, QueueProcessor
+{
   private readonly logger = new Logger(RelayerService.name);
   private providers: Record<string, ethers.JsonRpcProvider> = {};
   private contracts: BridgeConfig[] = [];
@@ -40,10 +55,79 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
       lastSuccessfulCall: number;
       consecutiveFailures: number;
       isHealthy: boolean;
+      lastBlockNumber?: number;
+      lastBlockTimestamp?: number;
+      lagWarningCount?: number;
     }
   >();
 
-  constructor(private readonly prisma: PrismaService) {}
+  // Database I/O optimization tracking
+  private dbWriteStats = {
+    totalWrites: 0,
+    skippedWrites: 0,
+    lastReset: Date.now(),
+  };
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly eventQueue: EventQueueService,
+    private readonly structuredLogger: StructuredLoggerService,
+    private readonly alertingService: AlertingService,
+  ) {}
+
+  // Implement QueueProcessor interface
+  async process(item: QueueItem): Promise<boolean> {
+    const startTime = Date.now();
+
+    try {
+      switch (item.type) {
+        case QueueItemType.LOCKED_EVENT:
+          await this.processLockedEventFromQueue(item.data);
+          break;
+        case QueueItemType.BURN_INITIATED_EVENT:
+          await this.processBurnInitiatedEventFromQueue(item.data);
+          break;
+        case QueueItemType.ACTION_PROPOSED_EVENT:
+          await this.processActionProposedEventFromQueue(item.data);
+          break;
+        case QueueItemType.ACTION_APPROVED_EVENT:
+          await this.processActionApprovedEventFromQueue(item.data);
+          break;
+        case QueueItemType.ACTION_EXECUTED_EVENT:
+          await this.processActionExecutedEventFromQueue(item.data);
+          break;
+        case QueueItemType.ACTION_CANCELED_EVENT:
+          await this.processActionCanceledEventFromQueue(item.data);
+          break;
+        default:
+          this.logger.warn(`Unknown queue item type: ${item.type}`);
+          return false;
+      }
+
+      const processingTime = Date.now() - startTime;
+      this.structuredLogger.logEventProcessing(
+        item.type,
+        item.data,
+        processingTime,
+        true,
+        undefined,
+        { retryAttempt: item.retryCount },
+      );
+
+      return true;
+    } catch (error) {
+      const processingTime = Date.now() - startTime;
+      this.structuredLogger.logEventProcessing(
+        item.type,
+        item.data,
+        processingTime,
+        false,
+        (error as Error).message,
+        { retryAttempt: item.retryCount },
+      );
+      return false;
+    }
+  }
 
   // Load lastBlock directly from database for each bridge config
   private async loadLastBlockFromDB(
@@ -88,6 +172,15 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async doUpdateLastBlock(cfg: BridgeConfig, newBlock: number) {
+    // Chỉ ghi database nếu block number thực sự thay đổi
+    if (cfg.lastBlock === newBlock) {
+      this.dbWriteStats.skippedWrites++;
+      this.logger.debug(
+        `Skipping database write for ${cfg.address}:${cfg.chainId} - lastBlock unchanged (${newBlock})`,
+      );
+      return;
+    }
+
     try {
       await this.prisma.bridgeDeployment.upsert({
         where: {
@@ -109,7 +202,14 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
           lastBlock: newBlock,
         },
       });
+
+      const oldBlock = cfg.lastBlock;
       cfg.lastBlock = newBlock;
+      this.dbWriteStats.totalWrites++;
+
+      this.logger.debug(
+        `Updated lastBlock for ${cfg.address}:${cfg.chainId}: ${oldBlock} -> ${newBlock}`,
+      );
     } catch (e) {
       this.logger.error(
         `Failed to update lastBlock for ${cfg.address}:${cfg.chainId}: ${(e as Error).message}`,
@@ -119,6 +219,10 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async persistStateTooDB() {
+    // Chỉ persist khi cần thiết (ví dụ: shutdown)
+    // Hàm này được gọi trong onModuleDestroy để đảm bảo state cuối cùng được lưu
+    this.logger.debug('Persisting final state to database...');
+
     const maxRetries = 3;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
@@ -149,6 +253,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
             }
           }
         });
+        this.logger.debug('Final state persisted successfully');
         break; // Success, exit loop
       } catch (e) {
         const msg = (e as Error).message || '';
@@ -197,6 +302,12 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     const startBlocks = (process.env.BRIDGE_START_BLOCKS || '')
       .split(',')
       .map((v) => Number(v) || undefined);
+
+    // Support for fallback RPC URLs (semicolon separated within each comma-separated entry)
+    const rpcFallbackUrls = (process.env.RPC_FALLBACK_URLS || '')
+      .split(',')
+      .map((urls) => urls.split(';').filter(Boolean));
+
     if (!addresses.length) {
       this.logger.warn('No bridge addresses configured. Set BRIDGE_ADDRESSES.');
       return;
@@ -209,12 +320,19 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         );
         continue;
       }
+
+      const primaryRpc = rpcUrls[i] ?? (process.env.RPC_URL || '');
+      const fallbackRpcs = rpcFallbackUrls[i] || [];
+      const allRpcs = [primaryRpc, ...fallbackRpcs].filter(Boolean);
+
       const cfg: BridgeConfig = {
         address: raw,
         chainId: chainIds[i] ?? 0,
         isSourceChain: sourceFlags[i] ?? false,
-        rpcUrl: rpcUrls[i] ?? (process.env.RPC_URL || ''),
+        rpcUrl: primaryRpc,
+        rpcUrls: allRpcs,
         startBlock: startBlocks[i],
+        currentRpcIndex: 0,
       };
       if (!cfg.rpcUrl) {
         this.logger.error(`Missing RPC URL for bridge index ${i}`);
@@ -233,9 +351,33 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
           `Loaded lastBlock ${lastBlock} for ${cfg.address}:${cfg.chainId}`,
         );
       }
+
+      this.logger.log(
+        `Configured ${this.contracts.length} bridge contracts with RPC fallback support`,
+      );
     }
 
     await this.initListeners();
+
+    // Register queue processors
+    this.eventQueue.registerProcessor(QueueItemType.LOCKED_EVENT, this);
+    this.eventQueue.registerProcessor(QueueItemType.BURN_INITIATED_EVENT, this);
+    this.eventQueue.registerProcessor(
+      QueueItemType.ACTION_PROPOSED_EVENT,
+      this,
+    );
+    this.eventQueue.registerProcessor(
+      QueueItemType.ACTION_APPROVED_EVENT,
+      this,
+    );
+    this.eventQueue.registerProcessor(
+      QueueItemType.ACTION_EXECUTED_EVENT,
+      this,
+    );
+    this.eventQueue.registerProcessor(
+      QueueItemType.ACTION_CANCELED_EVENT,
+      this,
+    );
 
     // Start periodic incremental scanning
     const scanIntervalMs = Number(
@@ -338,30 +480,105 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
   private getProvider(cfg: BridgeConfig) {
     const key = this.providerKey(cfg);
     if (!this.providers[key]) {
-      // Bind provider to expected chain id to avoid cross-network mismatches
-      this.providers[key] = new ethers.JsonRpcProvider(cfg.rpcUrl, cfg.chainId);
-
-      // Configure connection settings for better stability
-      const pollingMs = Number(process.env.RELAYER_POLLING_INTERVAL_MS || 4000);
-      const timeoutMs = Number(process.env.RELAYER_RPC_TIMEOUT_MS || 30000);
-      const retryCount = Number(process.env.RELAYER_RPC_RETRY_COUNT || 3);
-
-      try {
-        (this.providers[key] as any).pollingInterval = pollingMs;
-        // Set timeout for RPC calls
-        (this.providers[key] as any).timeout = timeoutMs;
-        // Configure retry mechanism
-        (this.providers[key] as any).retryCount = retryCount;
-      } catch {}
-
-      // Initialize connection health tracking
-      this.connectionHealth.set(key, {
-        lastSuccessfulCall: Date.now(),
-        consecutiveFailures: 0,
-        isHealthy: true,
-      });
+      this.createProvider(cfg);
     }
     return this.providers[key];
+  }
+
+  private createProvider(cfg: BridgeConfig) {
+    const key = this.providerKey(cfg);
+    const currentRpcUrl = this.getCurrentRpcUrl(cfg);
+
+    this.logger.debug(
+      `Creating provider for ${key} using RPC: ${currentRpcUrl}`,
+    );
+
+    // Bind provider to expected chain id to avoid cross-network mismatches
+    this.providers[key] = new ethers.JsonRpcProvider(
+      currentRpcUrl,
+      cfg.chainId,
+    );
+
+    // Configure connection settings for better stability
+    const pollingMs = Number(process.env.RELAYER_POLLING_INTERVAL_MS || 4000);
+    const timeoutMs = Number(process.env.RELAYER_RPC_TIMEOUT_MS || 30000);
+    const retryCount = Number(process.env.RELAYER_RPC_RETRY_COUNT || 3);
+
+    try {
+      (this.providers[key] as any).pollingInterval = pollingMs;
+      // Set timeout for RPC calls
+      (this.providers[key] as any).timeout = timeoutMs;
+      // Configure retry mechanism
+      (this.providers[key] as any).retryCount = retryCount;
+    } catch {}
+
+    // Initialize connection health tracking
+    this.connectionHealth.set(key, {
+      lastSuccessfulCall: Date.now(),
+      consecutiveFailures: 0,
+      isHealthy: true,
+      lastBlockNumber: undefined,
+      lastBlockTimestamp: undefined,
+      lagWarningCount: 0,
+    });
+  }
+
+  private getCurrentRpcUrl(cfg: BridgeConfig): string {
+    if (!cfg.rpcUrls || cfg.rpcUrls.length === 0) {
+      return cfg.rpcUrl;
+    }
+
+    const index = cfg.currentRpcIndex || 0;
+    return cfg.rpcUrls[index] || cfg.rpcUrl;
+  }
+
+  private async switchToNextRpcEndpoint(cfg: BridgeConfig): Promise<boolean> {
+    if (!cfg.rpcUrls || cfg.rpcUrls.length <= 1) {
+      this.logger.warn(
+        `No fallback RPC available for ${cfg.address}:${cfg.chainId}`,
+      );
+      return false;
+    }
+
+    const currentIndex = cfg.currentRpcIndex || 0;
+    const nextIndex = (currentIndex + 1) % cfg.rpcUrls.length;
+
+    if (nextIndex === 0) {
+      this.logger.warn(
+        `All RPC endpoints exhausted for ${cfg.address}:${cfg.chainId}, cycling back to primary`,
+      );
+    }
+
+    cfg.currentRpcIndex = nextIndex;
+    const newRpcUrl = cfg.rpcUrls[nextIndex];
+
+    this.logger.log(
+      `Switching RPC for ${cfg.address}:${cfg.chainId} to: ${newRpcUrl} (index: ${nextIndex})`,
+    );
+
+    // Destroy old provider and create new one
+    const key = this.providerKey(cfg);
+    if (this.providers[key]) {
+      this.providers[key].destroy?.();
+      delete this.providers[key];
+    }
+
+    this.createProvider(cfg);
+
+    // Test the new connection
+    try {
+      const provider = this.getProvider(cfg);
+      await provider.getBlockNumber();
+      this.logger.log(
+        `Successfully switched to new RPC endpoint for ${cfg.address}:${cfg.chainId}`,
+      );
+      return true;
+    } catch (error) {
+      this.logger.error(
+        `New RPC endpoint also failed for ${cfg.address}:${cfg.chainId}: ${(error as Error).message}`,
+      );
+      return false;
+    }
   }
 
   private async validateProviderAndContract(
@@ -406,8 +623,10 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    // Persist state after scanning
-    await this.persistStateTooDB();
+    // Không cần gọi persistStateTooDB() ở đây nữa.
+    // Hàm updateLastBlockSafely đã xử lý việc lưu trạng thái
+    // khi và chỉ khi có block mới được quét thành công.
+    // await this.persistStateTooDB(); // <--- Đã xóa để tối ưu I/O
   }
 
   private async scanBridgeEvents(cfg: BridgeConfig) {
@@ -425,14 +644,25 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
 
     try {
       latest = await provider.getBlockNumber();
-      this.updateConnectionHealth(key, true);
+      await this.updateConnectionHealth(key, true, cfg);
     } catch (e) {
-      this.updateConnectionHealth(key, false);
+      await this.updateConnectionHealth(key, false, cfg);
       this.logger.error(`Failed to get latest block for ${key}:`, e);
       throw e;
     }
 
+    // Apply confirmation blocks to avoid chain reorgs
+    const confirmationBlocks = Number(
+      process.env.RELAYER_CONFIRMATION_BLOCKS || 6,
+    );
+    const confirmedLatest = Math.max(0, latest - confirmationBlocks);
+
+    this.logger.debug(
+      `Latest block: ${latest}, Confirmed latest: ${confirmedLatest} (confirmations: ${confirmationBlocks})`,
+    );
+
     const range = Number(process.env.RELAYER_SCAN_RANGE_BLOCKS || 1000);
+    const maxChunkSize = Number(process.env.RELAYER_MAX_CHUNK_SIZE || 2000);
 
     let fromBlock: number;
     if (cfg.lastBlock !== undefined) {
@@ -440,15 +670,77 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     } else if (cfg.startBlock !== undefined) {
       fromBlock = cfg.startBlock;
     } else {
-      fromBlock = Math.max(0, latest - range);
+      fromBlock = Math.max(0, confirmedLatest - range);
     }
 
-    if (fromBlock > latest) return;
+    if (fromBlock > confirmedLatest) {
+      this.logger.debug(`No new confirmed blocks to scan for ${key}`);
+      return;
+    }
 
-    this.logger.debug(
-      `Scanning ${cfg.address} blocks ${fromBlock}-${latest} (${latest - fromBlock + 1} blocks)`,
+    // Chunk large ranges to avoid RPC timeouts
+    const totalBlocks = confirmedLatest - fromBlock + 1;
+    if (totalBlocks > maxChunkSize) {
+      await this.scanBridgeEventsInChunks(
+        cfg,
+        fromBlock,
+        confirmedLatest,
+        maxChunkSize,
+      );
+      return;
+    }
+
+    await this.scanBridgeEventsRange(cfg, fromBlock, confirmedLatest);
+
+    // Update lastBlock to confirmed latest
+    await this.updateLastBlockSafely(cfg, confirmedLatest);
+  }
+
+  // New method to scan events in chunks
+  private async scanBridgeEventsInChunks(
+    cfg: BridgeConfig,
+    fromBlock: number,
+    toBlock: number,
+    chunkSize: number,
+  ) {
+    this.logger.log(
+      `Scanning ${cfg.address} in chunks: ${fromBlock}-${toBlock} (${toBlock - fromBlock + 1} blocks, chunk size: ${chunkSize})`,
     );
 
+    for (let start = fromBlock; start <= toBlock; start += chunkSize) {
+      const end = Math.min(start + chunkSize - 1, toBlock);
+
+      try {
+        await this.scanBridgeEventsRange(cfg, start, end);
+
+        // Update progress after each chunk
+        await this.updateLastBlockSafely(cfg, end);
+
+        this.logger.debug(`Completed chunk ${start}-${end} for ${cfg.address}`);
+
+        // Small delay between chunks to avoid overwhelming the RPC
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      } catch (error) {
+        this.logger.error(
+          `Failed to scan chunk ${start}-${end} for ${cfg.address}:`,
+          error,
+        );
+        throw error;
+      }
+    }
+  }
+
+  // Extract the actual scanning logic
+  private async scanBridgeEventsRange(
+    cfg: BridgeConfig,
+    fromBlock: number,
+    toBlock: number,
+  ) {
+    this.logger.debug(
+      `Scanning ${cfg.address} blocks ${fromBlock}-${toBlock} (${toBlock - fromBlock + 1} blocks)`,
+    );
+
+    const provider = this.getProvider(cfg);
     const iface = new ethers.Interface(BRIDGE_ABI);
 
     // Get all event topics we care about
@@ -476,12 +768,12 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     const logs = await provider.getLogs({
       address: cfg.address,
       fromBlock,
-      toBlock: latest,
+      toBlock,
       topics: [eventTopics], // Any of these topics
     });
 
     this.logger.debug(
-      `Found ${logs.length} events in range ${fromBlock}-${latest} for ${cfg.address}`,
+      `Found ${logs.length} events in range ${fromBlock}-${toBlock} for ${cfg.address}`,
     );
 
     // Process logs in order
@@ -500,9 +792,6 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         this.logger.debug(`Failed to parse log: ${(e as Error).message}`);
       }
     }
-
-    // Update lastBlock safely
-    await this.updateLastBlockSafely(cfg, latest);
   }
 
   private async processScannedEvent(
@@ -859,7 +1148,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
           depositIdLc,
         );
         if (!linked) {
-          this.scheduleLinkRetry('origin', expectedActionId, depositIdLc);
+          await this.scheduleLinkRetry('origin', expectedActionId, depositIdLc);
         }
       }
     } catch (e) {
@@ -907,7 +1196,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
           burnIdLc,
         );
         if (!linked) {
-          this.scheduleLinkRetry('origin', expectedActionId, burnIdLc);
+          await this.scheduleLinkRetry('origin', expectedActionId, burnIdLc);
         }
       }
     } catch (e) {
@@ -1009,7 +1298,7 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
       // Try linking this action to an origin event if its expectedActionId matches
       const linked = await this.reverseLinkAction(actionIdLc);
       if (!linked) {
-        this.scheduleLinkRetry('action', actionIdLc);
+        await this.scheduleLinkRetry('action', actionIdLc);
       }
     } catch (e) {
       this.logger.error('ActionProposed store failed', e as any);
@@ -1265,10 +1554,11 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private scheduleLinkRetry(
+  private async scheduleLinkRetry(
     kind: 'origin' | 'action',
     actionId: string,
     originId?: string,
+    reason?: string,
   ) {
     const key = kind === 'origin' ? `${actionId}:${originId}` : actionId;
     const counterMap =
@@ -1276,39 +1566,96 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         ? this.pendingLinkRetryCounts
         : this.pendingReverseLinkRetryCounts;
     const attempt = (counterMap.get(key) || 0) + 1;
-    const max = Number(process.env.LINK_RETRY_MAX_ATTEMPTS || 5);
+    const max = Number(process.env.LINK_RETRY_MAX_ATTEMPTS || 10); // Increased default
+
     if (attempt > max) {
-      this.logger.warn(
-        `Link retry exhausted (${attempt - 1}/${max}) for ${kind} key=${key}`,
+      this.structuredLogger.logRetryExhausted(
+        kind,
+        actionId,
+        originId,
+        attempt - 1,
+        reason,
+        {
+          bridgeAddress: this.contracts[0]?.address,
+          chainId: this.contracts[0]?.chainId,
+        },
       );
+
+      // Send alert for retry exhaustion
+      await this.alertingService.alertLinkRetryExhausted(
+        kind,
+        actionId,
+        originId,
+        attempt - 1,
+      );
+
       counterMap.delete(key);
       return;
     }
+
     counterMap.set(key, attempt);
-    const baseDelay = Number(process.env.LINK_RETRY_BASE_DELAY_MS || 1500);
-    const delay = Math.min(baseDelay * Math.pow(2, attempt - 1), 30000);
+    const baseDelay = Number(process.env.LINK_RETRY_BASE_DELAY_MS || 2000); // Increased default
+    const delay = Math.min(baseDelay * Math.pow(2, attempt - 1), 60000); // Increased max delay
+
+    this.structuredLogger.logRetryScheduled(
+      kind,
+      actionId,
+      originId,
+      attempt,
+      max,
+      delay,
+      reason,
+      {
+        bridgeAddress: this.contracts[0]?.address,
+        chainId: this.contracts[0]?.chainId,
+      },
+    );
+
     setTimeout(async () => {
       try {
+        let linked = false;
+        let retryReason = reason;
+
         if (kind === 'origin' && originId) {
-          const linked = await this.linkOriginToAction(actionId, originId);
-          if (linked) {
-            counterMap.delete(key);
-            return;
+          linked = await this.linkOriginToAction(actionId, originId);
+          if (!linked) {
+            retryReason = 'Origin to action link still failed';
           }
         } else {
-          const linked = await this.reverseLinkAction(actionId);
-          if (linked) {
-            counterMap.delete(key);
-            return;
+          linked = await this.reverseLinkAction(actionId);
+          if (!linked) {
+            retryReason = 'Reverse action link still failed';
           }
         }
-        // schedule next
-        this.scheduleLinkRetry(kind, actionId, originId);
+
+        if (linked) {
+          counterMap.delete(key);
+          this.structuredLogger.logLinkAttempt(
+            kind,
+            actionId,
+            originId,
+            true,
+            'Retry successful',
+          );
+          return;
+        }
+
+        // schedule next retry
+        await this.scheduleLinkRetry(kind, actionId, originId, retryReason);
       } catch (e) {
-        this.logger.debug(
-          `scheduleLinkRetry error for ${key}: ${(e as Error).message}`,
+        const errorMessage = (e as Error).message;
+        this.structuredLogger.debug(
+          `Retry attempt failed for ${kind} link ${key}: ${errorMessage}`,
+          {
+            actionId,
+            originId,
+            retryAttempt: attempt,
+            errorCode: this.structuredLogger.inferErrorCode
+              ? this.structuredLogger.inferErrorCode(errorMessage)
+              : undefined,
+          },
         );
-        this.scheduleLinkRetry(kind, actionId, originId);
+        await this.scheduleLinkRetry(kind, actionId, originId, errorMessage);
       }
     }, delay).unref?.();
   }
@@ -1899,10 +2246,10 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         const provider = this.getProvider(cfg);
         const latest = await provider.getBlockNumber();
         await this.updateLastBlockSafely(cfg, latest);
-        this.updateConnectionHealth(this.providerKey(cfg), true);
+        await this.updateConnectionHealth(this.providerKey(cfg), true, cfg);
       } catch (e) {
         this.logger.error('watchdogTick item', e as any);
-        this.updateConnectionHealth(this.providerKey(cfg), false);
+        await this.updateConnectionHealth(this.providerKey(cfg), false, cfg);
         // Attempt provider refresh on failures
         try {
           const key = this.providerKey(cfg);
@@ -1922,8 +2269,12 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  // New method for connection health monitoring
-  private updateConnectionHealth(key: string, success: boolean) {
+  // New method for connection health monitoring with RPC fallback
+  private async updateConnectionHealth(
+    key: string,
+    success: boolean,
+    cfg?: BridgeConfig,
+  ) {
     const health = this.connectionHealth.get(key) || {
       lastSuccessfulCall: Date.now(),
       consecutiveFailures: 0,
@@ -1934,16 +2285,47 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
       health.lastSuccessfulCall = Date.now();
       health.consecutiveFailures = 0;
       health.isHealthy = true;
+
+      // Check for RPC lag if we have block number info
+      if (cfg) {
+        await this.checkRpcLag(key, cfg, health);
+      }
     } else {
       health.consecutiveFailures++;
       const maxFailures = Number(
         process.env.RELAYER_MAX_CONSECUTIVE_FAILURES || 5,
       );
+      const shouldTryFallback =
+        health.consecutiveFailures >= Math.floor(maxFailures / 2);
+
+      // Try switching RPC endpoint if we have fallbacks and failures are mounting
+      if (shouldTryFallback && cfg && cfg.rpcUrls && cfg.rpcUrls.length > 1) {
+        this.logger.warn(
+          `Attempting RPC fallback for ${key} after ${health.consecutiveFailures} failures`,
+        );
+
+        const switchedSuccessfully = await this.switchToNextRpcEndpoint(cfg);
+        if (switchedSuccessfully) {
+          // Reset health tracking for new endpoint
+          health.consecutiveFailures = 0;
+          health.lastSuccessfulCall = Date.now();
+          health.isHealthy = true;
+          this.logger.log(`RPC fallback successful for ${key}`);
+        }
+      }
+
       health.isHealthy = health.consecutiveFailures < maxFailures;
 
       if (!health.isHealthy) {
         this.logger.warn(
           `Connection unhealthy for ${key}: ${health.consecutiveFailures} consecutive failures`,
+        );
+
+        // Send alert for unhealthy connection
+        await this.alertingService.alertConnectionUnhealthy(
+          key,
+          health.consecutiveFailures,
+          new Date(health.lastSuccessfulCall),
         );
       }
     }
@@ -1951,9 +2333,131 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
     this.connectionHealth.set(key, health);
   }
 
+  // Check if RPC is lagging behind compared to external sources
+  private async checkRpcLag(key: string, cfg: BridgeConfig, health: any) {
+    try {
+      const provider = this.getProvider(cfg);
+      const currentBlock = await provider.getBlockNumber();
+      const currentTime = Date.now();
+
+      // Update health tracking
+      health.lastBlockNumber = currentBlock;
+      health.lastBlockTimestamp = currentTime;
+
+      // Check lag against external source (if configured)
+      const externalRpcUrl = process.env.EXTERNAL_RPC_FOR_LAG_CHECK;
+      if (externalRpcUrl && externalRpcUrl !== this.getCurrentRpcUrl(cfg)) {
+        try {
+          const externalProvider = new ethers.JsonRpcProvider(
+            externalRpcUrl,
+            cfg.chainId,
+          );
+          const externalBlock = await externalProvider.getBlockNumber();
+
+          const blockLag = Math.max(0, externalBlock - currentBlock);
+          const maxAllowedLag = Number(process.env.RELAYER_MAX_BLOCK_LAG || 10);
+
+          if (blockLag > maxAllowedLag) {
+            health.lagWarningCount = (health.lagWarningCount || 0) + 1;
+
+            this.logger.warn(
+              `RPC lag detected for ${key}: ${blockLag} blocks behind (current: ${currentBlock}, external: ${externalBlock})`,
+            );
+
+            // Send alert if lag persists
+            if (health.lagWarningCount >= 3) {
+              await this.alertingService.sendAlert({
+                type: 'RPC_LAG' as any,
+                title: 'RPC Lag Detected',
+                message: `RPC endpoint ${key} is ${blockLag} blocks behind`,
+                severity: 'MEDIUM' as any,
+                metadata: {
+                  key,
+                  currentBlock,
+                  externalBlock,
+                  blockLag,
+                  chainId: cfg.chainId,
+                  rpcUrl: this.getCurrentRpcUrl(cfg),
+                },
+              });
+              health.lagWarningCount = 0; // Reset counter after alert
+            }
+          } else {
+            health.lagWarningCount = 0; // Reset if lag is acceptable
+          }
+
+          externalProvider.destroy?.();
+        } catch (error) {
+          this.logger.debug(
+            `Failed to check RPC lag against external source: ${(error as Error).message}`,
+          );
+        }
+      }
+    } catch (error) {
+      this.logger.debug(
+        `Failed to check RPC lag for ${key}: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  // Log database I/O optimization stats
+  private logDatabaseStats() {
+    const now = Date.now();
+    const timeSinceReset = now - this.dbWriteStats.lastReset;
+    const hoursSinceReset = timeSinceReset / (1000 * 60 * 60);
+
+    if (hoursSinceReset >= 1) {
+      // Log stats every hour
+      const totalAttempts =
+        this.dbWriteStats.totalWrites + this.dbWriteStats.skippedWrites;
+      const optimizationRate =
+        totalAttempts > 0
+          ? ((this.dbWriteStats.skippedWrites / totalAttempts) * 100).toFixed(1)
+          : '0.0';
+
+      this.logger.log(
+        `Database I/O Optimization Stats (last ${hoursSinceReset.toFixed(1)}h): ` +
+          `Total writes: ${this.dbWriteStats.totalWrites}, ` +
+          `Skipped writes: ${this.dbWriteStats.skippedWrites}, ` +
+          `Optimization rate: ${optimizationRate}%`,
+      );
+
+      // Reset stats
+      this.dbWriteStats.totalWrites = 0;
+      this.dbWriteStats.skippedWrites = 0;
+      this.dbWriteStats.lastReset = now;
+    }
+  }
+
+  // Get database I/O optimization stats
+  getDatabaseIoStats() {
+    const now = Date.now();
+    const timeSinceReset = now - this.dbWriteStats.lastReset;
+    const hoursSinceReset = timeSinceReset / (1000 * 60 * 60);
+    const totalAttempts =
+      this.dbWriteStats.totalWrites + this.dbWriteStats.skippedWrites;
+    const optimizationRate =
+      totalAttempts > 0
+        ? (this.dbWriteStats.skippedWrites / totalAttempts) * 100
+        : 0;
+
+    return {
+      totalWrites: this.dbWriteStats.totalWrites,
+      skippedWrites: this.dbWriteStats.skippedWrites,
+      totalAttempts,
+      optimizationRate: Number(optimizationRate.toFixed(2)),
+      timeSinceReset: Math.round(timeSinceReset / 1000), // seconds
+      hoursSinceReset: Number(hoursSinceReset.toFixed(2)),
+      timestamp: new Date().toISOString(),
+    };
+  }
+
   // New method for heartbeat monitoring
   private async heartbeatTick() {
     if (this.stopped) return;
+
+    // Log database optimization stats
+    this.logDatabaseStats();
 
     for (const cfg of this.contracts) {
       const key = this.providerKey(cfg);
@@ -1973,10 +2477,10 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         try {
           const provider = this.getProvider(cfg);
           await provider.getBlockNumber();
-          this.updateConnectionHealth(key, true);
+          await this.updateConnectionHealth(key, true, cfg);
           this.logger.debug(`Health check passed for ${key}`);
         } catch (e) {
-          this.updateConnectionHealth(key, false);
+          await this.updateConnectionHealth(key, false, cfg);
           this.logger.error(`Health check failed for ${key}:`, e);
 
           // Force provider refresh if health check fails
@@ -2010,5 +2514,263 @@ export class RelayerService implements OnModuleInit, OnModuleDestroy {
         e,
       );
     }
+  }
+
+  // New methods for improved debugging and monitoring
+
+  async getUnlinkedActions(limit: number = 100) {
+    try {
+      const unlinkedActions = await this.prisma.action.findMany({
+        where: {
+          originId: null,
+          executed: false,
+          canceled: false,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: limit,
+        select: {
+          actionId: true,
+          actionType: true,
+          token: true,
+          to: true,
+          amount: true,
+          bridgeAddress: true,
+          chainId: true,
+          createdAt: true,
+          approvals: true,
+          threshold: true,
+        },
+      });
+
+      // Try to find potential origins for each unlinked action
+      const enrichedActions = await Promise.all(
+        unlinkedActions.map(async (action) => {
+          const potentialOrigins = await this.findPotentialOrigins(
+            action.actionId,
+          );
+          return {
+            ...action,
+            potentialOrigins,
+            possibleReasons: this.analyzeLinkFailureReasons(
+              action,
+              potentialOrigins,
+            ),
+          };
+        }),
+      );
+
+      return {
+        total: unlinkedActions.length,
+        actions: enrichedActions,
+        summary: this.generateUnlinkedActionsSummary(enrichedActions),
+      };
+    } catch (error) {
+      this.structuredLogger.error('Failed to get unlinked actions', {
+        errorCode: ErrorCode.DATABASE_ERROR,
+      });
+      throw error;
+    }
+  }
+
+  async getLinkStatus() {
+    try {
+      const [
+        totalActions,
+        linkedActions,
+        unlinkedActions,
+        lockedCount,
+        burnCount,
+        orphanedOrigins,
+      ] = await Promise.all([
+        this.prisma.action.count(),
+        this.prisma.action.count({ where: { originId: { not: null } } }),
+        this.prisma.action.count({
+          where: {
+            originId: null,
+            executed: false,
+            canceled: false,
+          },
+        }),
+        this.prisma.lockedEvent.count(),
+        this.prisma.burnInitiatedEvent.count(),
+        this.getOrphanedOriginsCount(),
+      ]);
+
+      const totalOrigins = lockedCount + burnCount;
+
+      const linkRate =
+        totalActions > 0 ? (linkedActions / totalActions) * 100 : 0;
+
+      return {
+        totalActions,
+        linkedActions,
+        unlinkedActions,
+        linkRate: Math.round(linkRate * 100) / 100,
+        totalOrigins,
+        orphanedOrigins,
+        retryQueues: {
+          pendingOriginRetries: this.pendingLinkRetryCounts.size,
+          pendingActionRetries: this.pendingReverseLinkRetryCounts.size,
+        },
+        queueStatus: this.eventQueue.getQueueStatus(),
+      };
+    } catch (error) {
+      this.structuredLogger.error('Failed to get link status', {
+        errorCode: ErrorCode.DATABASE_ERROR,
+      });
+      throw error;
+    }
+  }
+
+  private async findPotentialOrigins(actionId: string) {
+    const [lockEvents, burnEvents] = await Promise.all([
+      this.prisma.lockedEvent.findMany({
+        where: { expectedActionId: this.lc(actionId) },
+        select: {
+          depositId: true,
+          expectedActionId: true,
+          bridgeAddress: true,
+          chainId: true,
+          sourceChainId: true,
+          targetChainId: true,
+          timestamp: true,
+        },
+      }),
+      this.prisma.burnInitiatedEvent.findMany({
+        where: { expectedActionId: this.lc(actionId) },
+        select: {
+          burnId: true,
+          expectedActionId: true,
+          bridgeAddress: true,
+          chainId: true,
+          sourceChainId: true,
+          targetChainId: true,
+          timestamp: true,
+        },
+      }),
+    ]);
+
+    return {
+      lockEvents,
+      burnEvents,
+      total: lockEvents.length + burnEvents.length,
+    };
+  }
+
+  private analyzeLinkFailureReasons(
+    action: any,
+    potentialOrigins: any,
+  ): string[] {
+    const reasons: string[] = [];
+
+    if (potentialOrigins.total === 0) {
+      reasons.push('No matching origin events found');
+
+      // Check if there might be actionId computation issues
+      reasons.push('Possible actionId computation mismatch');
+    } else if (potentialOrigins.total > 1) {
+      reasons.push(
+        `Multiple potential origins found (${potentialOrigins.total})`,
+      );
+    } else {
+      // Single potential origin but not linked
+      reasons.push('Origin found but linking failed');
+      reasons.push('Possible database constraint or timing issue');
+    }
+
+    return reasons;
+  }
+
+  private generateUnlinkedActionsSummary(actions: any[]) {
+    const byActionType = actions.reduce((acc, action) => {
+      acc[action.actionType] = (acc[action.actionType] || 0) + 1;
+      return acc;
+    }, {});
+
+    const byChain = actions.reduce((acc, action) => {
+      acc[action.chainId] = (acc[action.chainId] || 0) + 1;
+      return acc;
+    }, {});
+
+    const withPotentialOrigins = actions.filter(
+      (a) => a.potentialOrigins.total > 0,
+    ).length;
+    const withoutOrigins = actions.length - withPotentialOrigins;
+
+    return {
+      byActionType,
+      byChain,
+      withPotentialOrigins,
+      withoutOrigins,
+      avgAge:
+        actions.length > 0
+          ? Math.round(
+              (Date.now() -
+                actions.reduce((sum, a) => sum + a.createdAt.getTime(), 0) /
+                  actions.length) /
+                (1000 * 60),
+            )
+          : 0,
+    };
+  }
+
+  private async getOrphanedOriginsCount(): Promise<number> {
+    const [orphanedLocks, orphanedBurns] = await Promise.all([
+      this.prisma.lockedEvent.count({
+        where: {
+          expectedActionId: { not: null },
+          NOT: {
+            expectedActionId: {
+              in: await this.prisma.action
+                .findMany({
+                  select: { actionId: true },
+                })
+                .then((actions) => actions.map((a) => a.actionId)),
+            },
+          },
+        },
+      }),
+      this.prisma.burnInitiatedEvent.count({
+        where: {
+          expectedActionId: { not: null },
+          NOT: {
+            expectedActionId: {
+              in: await this.prisma.action
+                .findMany({
+                  select: { actionId: true },
+                })
+                .then((actions) => actions.map((a) => a.actionId)),
+            },
+          },
+        },
+      }),
+    ]);
+
+    return orphanedLocks + orphanedBurns;
+  }
+
+  // Queue processing methods
+  private async processLockedEventFromQueue(data: any) {
+    return this.storeLocked(data.cfg, data.args, data.evt);
+  }
+
+  private async processBurnInitiatedEventFromQueue(data: any) {
+    return this.storeBurnInitiated(data.cfg, data.args, data.evt);
+  }
+
+  private async processActionProposedEventFromQueue(data: any) {
+    return this.storeActionProposed(data.cfg, data.args, data.evt);
+  }
+
+  private async processActionApprovedEventFromQueue(data: any) {
+    return this.storeActionApproved(data.cfg, data.args, data.evt);
+  }
+
+  private async processActionExecutedEventFromQueue(data: any) {
+    return this.storeActionExecuted(data.cfg, data.args, data.evt);
+  }
+
+  private async processActionCanceledEventFromQueue(data: any) {
+    return this.storeActionCanceled(data.cfg, data.args, data.evt);
   }
 }
