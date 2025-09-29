@@ -674,7 +674,11 @@ export class RelayerService
     }
 
     if (fromBlock > confirmedLatest) {
-      this.logger.debug(`No new confirmed blocks to scan for ${key}`);
+      this.logger.debug(
+        `No new confirmed blocks to scan for ${key}: ` +
+          `fromBlock=${fromBlock}, confirmedLatest=${confirmedLatest}, ` +
+          `lastBlock=${cfg.lastBlock}, latest=${latest}, confirmations=${confirmationBlocks}`,
+      );
       return;
     }
 
@@ -2242,17 +2246,19 @@ export class RelayerService
 
   private async watchdogTick() {
     for (const cfg of this.contracts) {
+      const key = this.providerKey(cfg);
       try {
         const provider = this.getProvider(cfg);
-        const latest = await provider.getBlockNumber();
-        await this.updateLastBlockSafely(cfg, latest);
-        await this.updateConnectionHealth(this.providerKey(cfg), true, cfg);
+        // Chỉ cần gọi getBlockNumber để kiểm tra kết nối, không cần lưu lại giá trị
+        await provider.getBlockNumber();
+        // Nếu thành công, cập nhật trạng thái sức khỏe
+        await this.updateConnectionHealth(key, true, cfg);
       } catch (e) {
-        this.logger.error('watchdogTick item', e as any);
-        await this.updateConnectionHealth(this.providerKey(cfg), false, cfg);
-        // Attempt provider refresh on failures
+        this.logger.error(`Watchdog health check failed for ${key}:`, e as any);
+        await this.updateConnectionHealth(key, false, cfg);
+
+        // Logic làm mới provider khi có lỗi vẫn giữ nguyên
         try {
-          const key = this.providerKey(cfg);
           this.providers[key]?.destroy?.();
           delete this.providers[key];
           await this.validateProviderAndContract(cfg);
@@ -2429,6 +2435,84 @@ export class RelayerService
     }
   }
 
+  // Check and fix stuck state where lastBlock > confirmedLatest
+  async checkAndFixStuckState() {
+    const results: Array<{
+      address: string;
+      chainId: number;
+      oldLastBlock?: number;
+      newLastBlock?: number;
+      lastBlock?: number | undefined;
+      confirmedLatest?: number;
+      error?: string;
+      fixed: boolean;
+    }> = [];
+
+    for (const cfg of this.contracts) {
+      try {
+        const provider = this.getProvider(cfg);
+        const latest = await provider.getBlockNumber();
+        const confirmationBlocks = Number(
+          process.env.RELAYER_CONFIRMATION_BLOCKS || 6,
+        );
+        const confirmedLatest = Math.max(0, latest - confirmationBlocks);
+
+        if (cfg.lastBlock && cfg.lastBlock > confirmedLatest) {
+          this.logger.warn(
+            `Detected stuck state for ${cfg.address}:${cfg.chainId}: ` +
+              `lastBlock=${cfg.lastBlock} > confirmedLatest=${confirmedLatest}`,
+          );
+
+          // Reset lastBlock to confirmedLatest to unstick
+          const oldLastBlock = cfg.lastBlock;
+          cfg.lastBlock = confirmedLatest;
+
+          // Update database
+          await this.doUpdateLastBlock(cfg, confirmedLatest);
+
+          results.push({
+            address: cfg.address,
+            chainId: cfg.chainId,
+            oldLastBlock,
+            newLastBlock: confirmedLatest,
+            fixed: true,
+          });
+
+          this.logger.log(
+            `Fixed stuck state for ${cfg.address}:${cfg.chainId}: ` +
+              `${oldLastBlock} -> ${confirmedLatest}`,
+          );
+        } else {
+          results.push({
+            address: cfg.address,
+            chainId: cfg.chainId,
+            lastBlock: cfg.lastBlock,
+            confirmedLatest,
+            fixed: false,
+          });
+        }
+      } catch (error) {
+        this.logger.error(
+          `Failed to check stuck state for ${cfg.address}:${cfg.chainId}:`,
+          error,
+        );
+        results.push({
+          address: cfg.address,
+          chainId: cfg.chainId,
+          error: (error as Error).message,
+          fixed: false,
+        });
+      }
+    }
+
+    return {
+      timestamp: new Date().toISOString(),
+      results,
+      totalChecked: this.contracts.length,
+      totalFixed: results.filter((r) => r.fixed).length,
+    };
+  }
+
   // Get database I/O optimization stats
   getDatabaseIoStats() {
     const now = Date.now();
@@ -2458,6 +2542,25 @@ export class RelayerService
 
     // Log database optimization stats
     this.logDatabaseStats();
+
+    // Check for stuck state every 10 minutes (6 heartbeats * 10 minutes = 60 minutes)
+    const now = Date.now();
+    const lastStuckCheck = (this as any).lastStuckStateCheck || 0;
+    const stuckCheckInterval = 10 * 60 * 1000; // 10 minutes
+
+    if (now - lastStuckCheck > stuckCheckInterval) {
+      try {
+        const stuckResult = await this.checkAndFixStuckState();
+        if (stuckResult.totalFixed > 0) {
+          this.logger.warn(
+            `Heartbeat: Fixed ${stuckResult.totalFixed} stuck contracts during health check`,
+          );
+        }
+        (this as any).lastStuckStateCheck = now;
+      } catch (error) {
+        this.logger.error('Heartbeat: Failed to check stuck state:', error);
+      }
+    }
 
     for (const cfg of this.contracts) {
       const key = this.providerKey(cfg);

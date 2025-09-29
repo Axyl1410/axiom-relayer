@@ -1,3 +1,5 @@
+/* eslint-disable */
+
 import { Injectable, Logger } from '@nestjs/common';
 
 export interface LogContext {

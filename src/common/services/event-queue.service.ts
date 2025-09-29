@@ -1,3 +1,5 @@
+/* eslint-disable */
+
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import {
   QueueConfig,

@@ -143,4 +143,9 @@ export class RelayerController {
   getDatabaseIoStats() {
     return this.relayer.getDatabaseIoStats();
   }
+
+  @Get('debug/check-stuck-state')
+  async checkStuckState() {
+    return this.relayer.checkAndFixStuckState();
+  }
 }

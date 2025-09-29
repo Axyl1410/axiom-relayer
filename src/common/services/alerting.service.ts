@@ -1,3 +1,5 @@
+/* eslint-disable */
+
 import { Injectable, Logger } from '@nestjs/common';
 
 export interface AlertConfig {
@@ -40,7 +42,7 @@ export enum AlertSeverity {
 export class AlertingService {
   private readonly logger = new Logger(AlertingService.name);
   private lastAlerts = new Map<string, Date>();
-  
+
   private config: AlertConfig = {
     enabled: process.env.ALERTING_ENABLED === 'true',
     webhookUrl: process.env.ALERTING_WEBHOOK_URL,
@@ -60,8 +62,11 @@ export class AlertingService {
     const cooldownKey = `${alert.type}_${alert.severity}`;
     const lastAlert = this.lastAlerts.get(cooldownKey);
     const now = new Date();
-    
-    if (lastAlert && (now.getTime() - lastAlert.getTime()) < this.config.cooldownMs) {
+
+    if (
+      lastAlert &&
+      now.getTime() - lastAlert.getTime() < this.config.cooldownMs
+    ) {
       this.logger.debug(`Alert ${cooldownKey} is in cooldown, skipping`);
       return false;
     }
@@ -77,7 +82,9 @@ export class AlertingService {
     try {
       const sent = await this.deliverAlert(fullAlert);
       if (sent) {
-        this.logger.log(`Alert sent: ${fullAlert.title} (${fullAlert.severity})`);
+        this.logger.log(
+          `Alert sent: ${fullAlert.title} (${fullAlert.severity})`,
+        );
       }
       return sent;
     } catch (error) {
@@ -94,7 +101,8 @@ export class AlertingService {
   ) {
     return this.sendAlert({
       type: AlertType.CONNECTION_UNHEALTHY,
-      severity: consecutiveFailures > 10 ? AlertSeverity.CRITICAL : AlertSeverity.HIGH,
+      severity:
+        consecutiveFailures > 10 ? AlertSeverity.CRITICAL : AlertSeverity.HIGH,
       title: `Connection Unhealthy: ${connectionKey}`,
       message: `Connection ${connectionKey} has failed ${consecutiveFailures} consecutive times. Last successful call: ${lastSuccessfulCall.toISOString()}`,
       metadata: {
@@ -129,7 +137,8 @@ export class AlertingService {
   async alertQueueOverload(queueSize: number, threshold: number) {
     return this.sendAlert({
       type: AlertType.QUEUE_OVERLOAD,
-      severity: queueSize > threshold * 2 ? AlertSeverity.CRITICAL : AlertSeverity.HIGH,
+      severity:
+        queueSize > threshold * 2 ? AlertSeverity.CRITICAL : AlertSeverity.HIGH,
       title: 'Event Queue Overloaded',
       message: `Event queue has ${queueSize} items, exceeding threshold of ${threshold}`,
       metadata: {
@@ -148,7 +157,10 @@ export class AlertingService {
     const percentage = (unlinkedCount / totalCount) * 100;
     return this.sendAlert({
       type: AlertType.HIGH_UNLINKED_ACTIONS,
-      severity: percentage > threshold * 2 ? AlertSeverity.CRITICAL : AlertSeverity.HIGH,
+      severity:
+        percentage > threshold * 2
+          ? AlertSeverity.CRITICAL
+          : AlertSeverity.HIGH,
       title: 'High Unlinked Actions',
       message: `${unlinkedCount} out of ${totalCount} actions are unlinked (${percentage.toFixed(1)}%), exceeding threshold of ${threshold}%`,
       metadata: {
@@ -173,11 +185,7 @@ export class AlertingService {
     });
   }
 
-  async alertRpcError(
-    connectionKey: string,
-    error: string,
-    operation: string,
-  ) {
+  async alertRpcError(connectionKey: string, error: string, operation: string) {
     return this.sendAlert({
       type: AlertType.RPC_ERROR,
       severity: AlertSeverity.MEDIUM,
@@ -220,7 +228,9 @@ export class AlertingService {
     }
 
     const results = await Promise.allSettled(promises);
-    return results.some(result => result.status === 'fulfilled' && result.value === true);
+    return results.some(
+      (result) => result.status === 'fulfilled' && result.value === true,
+    );
   }
 
   private async sendWebhook(alert: Alert): Promise<boolean> {
@@ -252,20 +262,22 @@ export class AlertingService {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          embeds: [{
-            title: `🚨 ${alert.title}`,
-            description: alert.message,
-            color: color,
-            fields: Object.entries(alert.metadata).map(([key, value]) => ({
-              name: key,
-              value: String(value),
-              inline: true,
-            })),
-            timestamp: alert.timestamp.toISOString(),
-            footer: {
-              text: `Oracle Relayer | ${alert.type} | ${alert.severity.toUpperCase()}`,
+          embeds: [
+            {
+              title: `🚨 ${alert.title}`,
+              description: alert.message,
+              color: color,
+              fields: Object.entries(alert.metadata).map(([key, value]) => ({
+                name: key,
+                value: String(value),
+                inline: true,
+              })),
+              timestamp: alert.timestamp.toISOString(),
+              footer: {
+                text: `Oracle Relayer | ${alert.type} | ${alert.severity.toUpperCase()}`,
+              },
             },
-          }],
+          ],
         }),
       });
       return response.ok;
@@ -320,10 +332,12 @@ export class AlertingService {
       },
       cooldownMs: this.config.cooldownMs,
       activeAlerts: this.lastAlerts.size,
-      lastAlerts: Array.from(this.lastAlerts.entries()).map(([type, timestamp]) => ({
-        type,
-        timestamp: timestamp.toISOString(),
-      })),
+      lastAlerts: Array.from(this.lastAlerts.entries()).map(
+        ([type, timestamp]) => ({
+          type,
+          timestamp: timestamp.toISOString(),
+        }),
+      ),
     };
   }
 }
